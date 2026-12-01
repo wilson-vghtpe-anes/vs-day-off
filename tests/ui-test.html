@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>測試版：主治醫師排休抽籤</title>
+  <!-- 把 Supabase 換成瀏覽器內的 PGlite 模擬，config 換成測試值 -->
+  <script type="importmap">
+  {
+    "imports": {
+      "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm": "/tests/mock-supabase.js",
+      "/config.js": "/tests/test-config.js"
+    }
+  }
+  </script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div style="background:#fff3cd;padding:4px 12px;font-size:13px">測試模式（資料只在記憶體）：管理帳號 vghuser / vghuser；陳甲 1001、林乙 1002、黃丙 1003、張丁 1004 密碼 123456；李戊 1005 / 000005（預設密碼，第一次登入要改）</div>
+  <div id="app"><div class="center-msg">載入中…</div></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

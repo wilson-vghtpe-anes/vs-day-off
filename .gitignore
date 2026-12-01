@@ -1,0 +1,12 @@
+tests/node_modules/
+tests/screenshots/
+tests/package-lock.json
+.env
+*.log
+
+# 含醫師個資／預設密碼（麻專字號）的檔案：絕對不要上傳（GitHub Pages 會公開整個 repo）
+private/
+*.xlsx
+*.xls
+*.csv
+*.pdf

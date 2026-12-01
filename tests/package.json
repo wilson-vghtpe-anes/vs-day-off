@@ -1,0 +1,1 @@
+{"name":"leave-lottery-tests","private":true,"type":"module","dependencies":{"@electric-sql/pglite":"^0.6.1","puppeteer-core":"^25.19.0"}}
