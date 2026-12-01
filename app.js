@@ -1152,6 +1152,16 @@ async function resetPassword(d) {
   if (ok) { toast(`已重設 ${d.name} 的密碼，下次登入需先修改`); renderApp(); }
 }
 
+/** 一鍵還原成預設密碼（最近一次由管理員設定的密碼，例如匯入時的麻專字號） */
+async function restoreDefault(d) {
+  if (!confirm(`把 ${d.name}（${d.login_code}）的密碼還原成預設密碼？\n（預設密碼＝匯入時的麻專字號，或最近一次「重設密碼」設定的密碼；下次登入需再修改）`)) return;
+  const ok = await act(async () => {
+    await q(sb.rpc('admin_restore_default', { p_doctor: d.id }));
+    await loadAll();
+  });
+  if (ok) { toast(`已還原 ${d.name} 的預設密碼`); renderApp(); }
+}
+
 function viewAdminDoctors() {
   const name = el('input', { placeholder: '姓名' });
   const code = el('input', { placeholder: '燈號（4 碼）', maxlength: '5', style: 'width:8em' });
@@ -1206,7 +1216,9 @@ function viewAdminDoctors() {
             : d.must_change_password ? el('span', { class: 'muted' }, '尚未改預設密碼') : '✔ 已改密碼'),
           el('td', {}, el('input', { type: 'checkbox', checked: d.is_admin, disabled: self, title: self ? '不能取消自己的管理員' : '', onchange: (e) => updateDoctor(d.id, { is_admin: e.target.checked }) })),
           el('td', {}, el('input', { type: 'checkbox', checked: d.active, disabled: self, title: self ? '不能停用自己' : '', onchange: (e) => updateDoctor(d.id, { active: e.target.checked }) })),
-          el('td', {}, el('button', { class: 'mini', onclick: () => resetPassword(d) }, d.auth_user_id ? '重設密碼' : '建立帳號')),
+          el('td', { class: 'nowrap' },
+            d.auth_user_id && !self && el('button', { class: 'mini', title: '還原成預設密碼（不用輸入）', onclick: () => restoreDefault(d) }, '還原預設密碼'), ' ',
+            el('button', { class: 'mini', title: '自己輸入一組新的預設密碼', onclick: () => resetPassword(d) }, d.auth_user_id ? '重設密碼' : '建立帳號')),
           el('td', {}, !self && el('button', {
             class: 'mini danger', onclick: async () => {
               if (!confirm(`確定刪除 ${d.name}？登入帳號、所有月份的放籤與抽籤結果都會刪除。\n（只是暫時不參加，請改用「啟用」取消勾選）`)) return;
@@ -1215,7 +1227,8 @@ function viewAdminDoctors() {
             },
           }, '刪除')));
       }))),
-    el('p', { class: 'muted small' }, '停用的醫師不能登入使用，但保留過去的紀錄。忘記密碼的醫師按「重設密碼」，下次登入會要求自己再改。'));
+    el('p', { class: 'muted small' }, '停用的醫師不能登入使用，但保留過去的紀錄。',
+      el('br'), '「還原預設密碼」：一鍵改回預設密碼（匯入時的麻專字號，或最近一次「重設密碼」設定的密碼），適合測試完或醫師忘記密碼時使用；「重設密碼」：自己輸入一組新的。兩種都會要求醫師下次登入再改。'));
 
   return el('div', {}, add, table);
 }
@@ -1232,7 +1245,7 @@ const FIELD_LABEL = {
 const ACTION_LABEL = {
   INSERT: '新增', UPDATE: '修改', DELETE: '刪除', SET_BIDS: '放籤', CREATE_PERIOD: '建立月份',
   SET_ALL_CAPACITY: '批次上限', DRAW: '抽籤', FIXED_LEAVE: '預排請假',
-  RESET_PASSWORD: '重設密碼', CHANGE_PASSWORD: '修改密碼',
+  RESET_PASSWORD: '重設密碼', CHANGE_PASSWORD: '修改密碼', RESTORE_PASSWORD: '還原預設密碼',
 };
 const fmtTickets = (arr) => (arr || []).map(b => `#${b.ticket}${b.fixed ? '🔒' : ''} ${fmtDate(b.date)}${HALF[b.half]}`).join('、') || '（無）';
 
@@ -1257,6 +1270,7 @@ function describeAudit(a) {
         (n.slots || []).map(s => `${fmtDate(s.date)}${HALF[s.half]}`).join('、'), n.note && `（${n.note}）`,
         el('details', {}, el('summary', {}, '籤號變化'), el('div', { class: 'small' }, '原：', fmtTickets(o)), el('div', { class: 'small' }, '新：', fmtTickets(n.tickets))));
     case 'RESET_PASSWORD': return `重設 ${row.doctor ?? ''} 的密碼（下次登入需自行修改）`;
+    case 'RESTORE_PASSWORD': return `還原 ${row.doctor ?? ''} 的預設密碼（下次登入需自行修改）`;
     case 'CHANGE_PASSWORD': return '修改自己的密碼';
     case 'CREATE_PERIOD': return `${row.year} 年 ${row.month} 月，${row.slots} 個時段，每時段上限 ${row.default_capacity}`;
     case 'SET_ALL_CAPACITY': return `所有時段上限設為 ${row.capacity}`;

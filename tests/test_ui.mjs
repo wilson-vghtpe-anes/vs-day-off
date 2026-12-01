@@ -113,9 +113,12 @@ await fill('textarea', '周一, 2002, 000777');
 await click('button', '全部新增');
 ok((await lastToast()).includes('已新增 1 位'), '貼上多位：新增周一');
 await page.evaluate(() => { window.prompt = () => '654321'; });
-await page.evaluate(() => [...document.querySelectorAll('tbody tr')].find(tr => tr.querySelector('input')?.value === '張丁').querySelector('button.mini').click());
-await settle();
+const clickRowBtn = (name, label) => page.evaluate((name, label) => [...[...document.querySelectorAll('tbody tr')].find(tr => tr.querySelector('input')?.value === name).querySelectorAll('button')].find(b => b.textContent === label).click(), name, label).then(settle);
+await clickRowBtn('張丁', '重設密碼');
 ok((await lastToast()).includes('已重設 張丁 的密碼'), '重設張丁密碼');
+await clickRowBtn('李戊', '還原預設密碼');                 // 李戊剛才改成 lee12345 → 一鍵還原成 000005
+ok((await lastToast()).includes('已還原 李戊 的預設密碼'), '一鍵還原李戊的預設密碼');
+ok(await page.evaluate(() => [...document.querySelectorAll('tbody tr')].find(tr => tr.querySelector('input')?.value === '李戊').innerText.includes('尚未改預設密碼')), '李戊狀態變回「尚未改預設密碼」');
 await page.evaluate(() => { window.prompt = () => null; });
 await shot('01c-admin-doctors');
 await logout();
@@ -127,6 +130,13 @@ await page.waitForSelector('input.code-input', { timeout: 10000 });
 await typeLogin('1004', '654321');
 await page.waitForFunction(() => document.body.innerText.includes('請先設定新密碼'), { timeout: 20000 });
 ok(true, '被重設密碼的張丁用新密碼登入 → 要先改密碼');
+await click('button', '登出');
+await page.waitForSelector('input.code-input', { timeout: 10000 });
+await typeLogin('1005', 'lee12345');
+ok((await lastToast()).includes('燈號或密碼錯誤'), '還原後，李戊測試時改的密碼失效');
+await typeLogin('1005', '000005');
+await page.waitForFunction(() => document.body.innerText.includes('請先設定新密碼'), { timeout: 20000 });
+ok(true, '李戊用預設密碼（麻專字號）登入 → 要先改密碼');
 await click('button', '登出');
 await page.waitForSelector('input.code-input', { timeout: 10000 });
 

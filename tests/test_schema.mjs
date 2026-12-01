@@ -94,6 +94,26 @@ await expectError(() => as(A, `select public.admin_set_password($1, '111111')`, 
 await as(adminId, `select public.admin_set_password((select id from public.doctors where login_code='a001'), '654321')`);
 ok(await login('a001', '654321'), '管理員重設甲的密碼');
 ok((await db.query(`select must_change_password m from public.doctors where login_code='a001'`)).rows[0].m === true, '重設後甲又必須改密碼');
+
+console.log('\n[2b] 還原預設密碼');
+const aDocRow = (await db.query(`select id from public.doctors where login_code='a001'`)).rows[0].id;
+await as(A, `select public.change_my_password('654321', 'mine9999')`);       // 甲（測試時）改了密碼
+ok(await login('a001', 'mine9999'), '甲改成自己的密碼');
+await expectError(() => as(A, `select public.admin_restore_default($1)`, [aDocRow]), /只有管理員/, '一般醫師不能還原密碼');
+await expectError(() => as(A, `select * from public.account_defaults`), /permission denied/, '醫師讀不到預設密碼雜湊');
+await expectError(() => as(adminId, `select * from public.account_defaults`), /permission denied/, '連管理員也讀不到預設密碼雜湊');
+await as(adminId, `select public.admin_restore_default($1)`, [aDocRow]);
+ok(await login('a001', '654321') && !(await login('a001', 'mine9999')), '一鍵還原：回到管理員最近設定的預設密碼（654321）');
+ok((await db.query(`select must_change_password m from public.doctors where login_code='a001'`)).rows[0].m === true, '還原後下次登入又要改密碼');
+const bDocRow = (await db.query(`select id from public.doctors where login_code='1002'`)).rows[0].id;
+await as(B, `select public.change_my_password('000847', 'bpass123')`);
+await as(adminId, `select public.admin_restore_default($1)`, [bDocRow]);
+ok(await login('1002', '000847'), '乙還原成匯入時的預設密碼（麻專字號）');
+await db.exec(`delete from public.account_defaults where doctor_id = '${bDocRow}'`);
+await expectError(() => as(adminId, `select public.admin_restore_default($1)`, [bDocRow]), /沒有 .* 的預設密碼紀錄/, '沒有預設密碼紀錄時提示改用重設密碼');
+await as(adminId, `select public.admin_set_password($1, '000847')`, [bDocRow]);   // 補回
+ok((await as(adminId, `select count(*)::int n from public.audit_log where action='RESTORE_PASSWORD'`))[0].n === 2, '還原密碼有編輯紀錄');
+
 await as(adminId, `update public.doctors set login_code='A009' where login_code='a001'`);
 ok(await login('a009', '654321') && !(await login('a001', '654321')), '管理員改燈號 → 用新燈號登入');
 await as(adminId, `update public.doctors set login_code='A001' where login_code='a009'`);

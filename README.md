@@ -61,7 +61,8 @@
 
 ### 2. 建立醫師帳號（燈號登入，不用 Email）
 - 帳號 = **4 碼燈號**（班表上的 `5562B` 只取前 4 碼 `5562`；登入時打 `5562B` 也可以）。
-- 預設密碼 = **麻專字號 6 碼**。第一次登入會**強制先改密碼**。忘記密碼由管理員在「醫師名單」按「重設密碼」。
+- 預設密碼 = **麻專字號 6 碼**。第一次登入會**強制先改密碼**。
+- 管理員在「醫師名單」可以：**還原預設密碼**（一鍵改回預設密碼，不用輸入；測試完或醫師忘記密碼時用）或**重設密碼**（自己輸入一組新的）。系統只存預設密碼的雜湊，不存原文。
 - 從字號 Excel ＋ 班表 PDF 產生建帳號的 SQL：
   ```
   py -3 tools/產生帳號SQL.py  主治&住院醫師字號.xlsx  上傳版科部班表.pdf
@@ -107,6 +108,7 @@ anon key 本來就是公開給瀏覽器用的，可以放進網頁。**絕對不
 | `index.html` / `app.js` / `style.css` | 網頁 |
 | `config.js` | Supabase 連線設定 |
 | `supabase/schema.sql` | 資料表、權限、帳號、抽籤函式、編輯紀錄 |
+| `supabase/patch_*.sql` | 已上線資料庫的修正檔（依序在 SQL Editor 執行；新專案只需 schema.sql） |
 | `tools/產生帳號SQL.py` | 由字號 Excel＋班表 PDF 產生建帳號 SQL（輸出到 private/） |
 | `private/`（不上傳） | 含預設密碼的建帳號 SQL |
 | `tests/test_schema.mjs` | 資料庫邏輯測試（PGlite 模擬 Supabase，不需連網） |
@@ -117,7 +119,7 @@ anon key 本來就是公開給瀏覽器用的，可以放進網頁。**絕對不
 ```bash
 cd tests
 npm install
-node test_schema.mjs          # 資料庫邏輯 104 項
+node test_schema.mjs          # 資料庫邏輯 113 項
 node serve.mjs                # 另開視窗：http://localhost:8765/tests/ui-test.html 可直接玩
 node test_ui.mjs              # 需先啟動 serve.mjs；截圖在 tests/screenshots/
 ```

@@ -28,6 +28,7 @@ drop table if exists public.results cascade;
 drop table if exists public.bids cascade;
 drop table if exists public.slots cascade;
 drop table if exists public.periods cascade;
+drop table if exists public.account_defaults cascade;
 drop table if exists public.doctors cascade;
 
 -- ── 資料表 ───────────────────────────────────────────────────────────────────
@@ -46,6 +47,13 @@ create table public.doctors (
 );
 
 -- 月份
+-- 預設密碼的 bcrypt 雜湊（「還原預設密碼」用）。不存原文；不開放給任何網頁角色讀取，只有內部函式使用
+create table public.account_defaults (
+  doctor_id     uuid primary key references public.doctors(id) on delete cascade,
+  default_hash  text not null,
+  updated_at    timestamptz not null default now()
+);
+
 create table public.periods (
   id                uuid primary key default gen_random_uuid(),
   year              int  not null check (year between 2000 and 2100),
@@ -286,6 +294,7 @@ create trigger doctors_sync_auth after update or delete on public.doctors
   for each row execute function public.doctors_sync_auth();
 
 -- 內部：建立登入帳號或重設密碼（已確認、不寄信）
+-- p_must_change = true 表示這是管理員給的預設密碼：同時記下它的雜湊，供「還原預設密碼」使用
 create or replace function public._set_password(p_doctor uuid, p_password text, p_must_change boolean)
 returns void
 language plpgsql security definer set search_path = public as $$
@@ -293,6 +302,7 @@ declare
   v_doc   public.doctors%rowtype;
   v_uid   uuid;
   v_email text;
+  v_hash  text;
 begin
   if p_password is null or length(p_password) < 6 then
     raise exception '密碼至少 6 碼';
@@ -301,6 +311,7 @@ begin
   if not found then
     raise exception '找不到這位醫師';
   end if;
+  v_hash := extensions.crypt(p_password, extensions.gen_salt('bf'));
   v_email := public.login_email(v_doc.login_code);
   v_uid := v_doc.auth_user_id;
   if v_uid is null then
@@ -314,7 +325,7 @@ begin
                             raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
                             confirmation_token, email_change, email_change_token_new, recovery_token)
     values ('00000000-0000-0000-0000-000000000000', v_uid, 'authenticated', 'authenticated', v_email,
-            extensions.crypt(p_password, extensions.gen_salt('bf')), now(),
+            v_hash, now(),
             '{"provider":"email","providers":["email"]}'::jsonb, '{}'::jsonb, now(), now(), '', '', '', '');
     insert into auth.identities (provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
     values (v_uid::text, v_uid,
@@ -323,11 +334,42 @@ begin
     perform set_config('app.creating_account', 'off', true);
   else
     update auth.users
-       set encrypted_password = extensions.crypt(p_password, extensions.gen_salt('bf')),
-           email = v_email, updated_at = now()
+       set encrypted_password = v_hash, email = v_email, updated_at = now()
      where id = v_uid;
   end if;
   update public.doctors set auth_user_id = v_uid, must_change_password = p_must_change where id = p_doctor;
+  if p_must_change then
+    insert into public.account_defaults(doctor_id, default_hash) values (p_doctor, v_hash)
+    on conflict (doctor_id) do update set default_hash = excluded.default_hash, updated_at = now();
+  end if;
+end $$;
+
+-- 管理員：把某個帳號還原成預設密碼（最近一次由管理員設定的密碼，例如麻專字號）；下次登入要再改
+-- 只複製雜湊值，管理員看不到密碼原文
+create or replace function public.admin_restore_default(p_doctor uuid)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_hash text;
+  v_uid  uuid;
+  v_name text;
+begin
+  if not public.is_admin() then
+    raise exception '只有管理員可以還原密碼';
+  end if;
+  select a.default_hash, d.auth_user_id, d.name into v_hash, v_uid, v_name
+    from public.doctors d left join public.account_defaults a on a.doctor_id = d.id
+   where d.id = p_doctor;
+  if v_name is null then
+    raise exception '找不到這位醫師';
+  end if;
+  if v_hash is null or v_uid is null then
+    raise exception '沒有 % 的預設密碼紀錄，請改用「重設密碼」手動設定', v_name;
+  end if;
+  update auth.users set encrypted_password = v_hash, updated_at = now() where id = v_uid;
+  update public.doctors set must_change_password = true where id = p_doctor;
+  perform public.write_audit('RESTORE_PASSWORD', 'doctors', p_doctor::text, null, null,
+    jsonb_build_object('doctor', v_name));
 end $$;
 
 -- 只能在 SQL Editor 執行：初次匯入醫師並建立帳號（已存在的燈號只更新姓名／管理員，不動密碼）
@@ -710,6 +752,7 @@ alter table public.slots     enable row level security;
 alter table public.bids      enable row level security;
 alter table public.results   enable row level security;
 alter table public.audit_log enable row level security;
+alter table public.account_defaults enable row level security;   -- 沒有任何 policy → 網頁角色完全讀不到
 
 -- 醫師名單：登入者都能看（顯示姓名用）；只有管理員能改
 create policy doctors_select on public.doctors for select to authenticated using (true);
@@ -748,7 +791,7 @@ create policy audit_select on public.audit_log for select to authenticated
 
 -- ── 權限 ─────────────────────────────────────────────────────────────────────
 -- 新版 Supabase 專案不會自動開放資料表給 authenticated，這裡明確授權（實際能看／能改哪幾筆由上面的 RLS 決定）
-revoke all on public.doctors, public.periods, public.slots, public.bids, public.results, public.audit_log from anon, authenticated;
+revoke all on public.doctors, public.periods, public.slots, public.bids, public.results, public.audit_log, public.account_defaults from anon, authenticated;
 grant usage on schema public to authenticated;
 grant select on public.doctors, public.periods, public.slots, public.bids, public.results, public.audit_log to authenticated;
 grant update, delete on public.doctors, public.periods to authenticated;   -- 只有管理員（RLS）
@@ -763,7 +806,7 @@ grant execute on function public.my_doctor_id(), public.is_admin(), public.perio
   public.create_period(int, int, int), public.set_all_capacity(uuid, int),
   public.set_my_bids(uuid, uuid[]), public.run_draw(uuid),
   public.set_fixed_leaves(uuid, uuid, uuid[], boolean, text),
-  public.admin_add_doctor(text, text, text), public.admin_set_password(uuid, text),
+  public.admin_add_doctor(text, text, text), public.admin_set_password(uuid, text), public.admin_restore_default(uuid),
   public.change_my_password(text, text)
   to authenticated;
 -- 其餘（write_audit、_set_password、seed_doctor、renumber_bids…）只給內部或 SQL Editor 使用
