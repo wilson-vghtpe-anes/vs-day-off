@@ -65,7 +65,7 @@ async function logout() {
   await page.waitForSelector('.auth-card', { timeout: 10000 });
 }
 const tab = (name) => click('nav.tabs button', name, { exact: true });
-const clickSlot = (i) => page.evaluate(i => document.querySelectorAll('button.slot.open')[i].click(), i).then(settle);
+const clickSlot = (i) => page.evaluate(i => document.querySelectorAll('button.dslot.open')[i].click(), i).then(settle);
 
 await page.goto(BASE, { waitUntil: 'networkidle0' });
 await page.waitForSelector('.auth-card', { timeout: 60000 });
@@ -185,8 +185,8 @@ await click('.st-btn', '開放登記');
 ok(await page.evaluate(() => document.querySelector('.st-btn.active')?.textContent === '開放登記'), '狀態改為開放登記');
 await logout();
 
-const openCells = () => page.evaluate(() => [...document.querySelectorAll('button.slot.open')].map(b => ({ t: b.innerText, dis: b.disabled, cls: b.className })));
-const clickFree = (i) => page.evaluate(i => document.querySelectorAll('button.slot.open:not(:disabled)')[i].click(), i).then(settle);
+const openCells = () => page.evaluate(() => [...document.querySelectorAll('button.dslot.open')].map(b => ({ t: b.innerText, dis: b.disabled, cls: b.className })));
+const clickFree = (i) => page.evaluate(i => document.querySelectorAll('button.dslot.open:not(:disabled)')[i].click(), i).then(settle);
 
 console.log('[醫師登記請假]');
 await login('a@test.org');
@@ -198,6 +198,7 @@ ok(cells.some(c => c.dis && c.cls.includes('full') && c.t.includes('張丁')), '
 ok(await page.evaluate(() => document.querySelector('.leave-list li.admin-leave')?.innerText.includes('出國開會')), '我的請假：看得到管理員幫我登記的備註「出國開會」');
 await clickFree(0); await clickFree(1);                     // 1/4 下午、1/5 下午
 ok((await text()).includes('登記請假（2 個時段）'), '選取 2 個時段');
+ok(await page.evaluate(() => document.querySelectorAll('.cal.split .ov-box.picked').length === 2), '選取中的時段：格子裡顯示「我（選取中・未送出）」');
 await page.evaluate(() => { const n = document.querySelector('textarea.note-box'); n.value = '家庭因素'; n.dispatchEvent(new Event('input')); });
 await shot('05-doctor-selected');
 await click('button.primary', '登記請假');
@@ -220,6 +221,9 @@ t = await dataText();
 ok(!['家庭因素', '小孩生病', '出國開會', '公假'].some(w => t.includes(w)), '林乙看不到任何人的備註（月曆）');
 cells = await openCells();
 ok(cells.some(c => c.dis && c.cls.includes('full') && c.t.includes('陳甲')), '1/4 下午被陳甲登記走 → 林乙看到額滿');
+ok(await page.evaluate(() => !!document.querySelector('.cal.split .day .ov-slot.h-am + .ov-slot.h-pm')), '醫師月曆也是上午、下午左右並排');
+ok(await page.evaluate(() =>
+  [...document.querySelectorAll('button.dslot.open')].every(b => b.querySelectorAll('.ov-box').length >= +b.querySelector('.ov-cnt').textContent.split('/')[1])), '每個時段畫出上限數量的格子');
 await click('.seg button', '列表');
 t = await dataText();
 ok(t.includes('陳甲') && !['家庭因素', '出國開會', '公假'].some(w => t.includes(w)), '列表模式也看不到備註');
@@ -297,7 +301,7 @@ await logout();
 
 console.log('[截止後醫師只能看]');
 await login('a@test.org');
-ok(!(await page.evaluate(() => document.querySelector('button.slot:not(:disabled)'))), '截止後月曆不能點');
+ok(!(await page.evaluate(() => document.querySelector('button.dslot:not(:disabled)'))), '截止後月曆不能點');
 ok(!(await page.evaluate(() => document.querySelector('.reg-box, .leave-list button, .note-input'))), '截止後沒有登記表單、取消按鈕、備註輸入框');
 ok((await text()).includes('家庭因素（小孩生病）'), '截止後仍看得到自己的備註');
 await shot('11-doctor-closed');

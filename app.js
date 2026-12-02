@@ -403,7 +403,7 @@ function calendar(cellFn, dayExtraFn, { split = false } = {}) {
     const row = Math.floor((d.d - 1 + firstDow) / 7) + 2;
     const allHoliday = ['AM', 'PM'].every(h => halves[h]?.status === 'holiday');
     grid.append(el('div', { class: 'day' + (allHoliday ? ' is-holiday' : ''), style: `grid-column:${d.dow};grid-row:${row}` },
-      el('div', { class: 'day-head' }, el('span', { class: 'day-num' }, `${d.m}/${d.d}`), dayExtraFn?.(date, halves, allHoliday)),
+      el('div', { class: 'day-head' }, el('span', {}, el('span', { class: 'day-num' }, `${d.m}/${d.d}`), el('span', { class: 'day-dow' }, `（${WEEK[d.dow]}）`)), dayExtraFn?.(date, halves, allHoliday)),
       cellFn(halves.AM, 'AM'), cellFn(halves.PM, 'PM')));
   }
   return el('div', { class: 'cal-wrap' }, grid);
@@ -480,8 +480,8 @@ async function saveNote(doctorId, slotId, note) {
 }
 
 function doctorCell(s) {
-  if (!s) return el('div', { class: 'slot none' });
-  if (s.status === 'holiday') return el('div', { class: 'slot holiday' }, el('span', { class: 'half' }, HALF[s.half]), el('small', {}, '放假'));
+  if (!s) return el('div', { class: 'ov-slot none' });
+  if (s.status === 'holiday') return el('div', { class: `ov-slot h-${s.half.toLowerCase()} holiday` }, el('div', { class: 'ov-head' }, HALF[s.half]), el('div', { class: 'ov-off' }, '假日'));
   const ls = leavesAt(s.id);
   const mine = myLeaveAt(s.id);
   const picked = S.sel.includes(s.id);
@@ -502,16 +502,25 @@ function doctorCell(s) {
     action = () => toggleSel(s.id); hint = '（點一下選取）';
   }
   const names = ls.map(l => docName(l.doctor_id) + (l.by_admin ? '🔒' : ''));
+  // 和請假總覽一樣：上限幾人就畫幾格，依登記先後填入；選取中（未送出）的我放在下一格
+  const boxes = ls.map((l, i) => {
+    const me = l.doctor_id === S.me.id;
+    return el('div', { class: 'ov-box' + (l.by_admin ? ' admin' : '') + (me ? ' me' : '') + (i >= s.capacity ? ' over' : '') },
+      el('span', { class: 'ov-name' }, l.by_admin && '🔒', docName(l.doctor_id)),
+      me && l.note && el('small', { class: 'ov-note' }, l.note));   // 備註只有自己的看得到
+  });
+  if (picked) boxes.push(el('div', { class: 'ov-box picked' }, el('span', { class: 'ov-name' }, S.me.name), el('small', { class: 'ov-note' }, '選取中・未送出')));
+  while (boxes.length < s.capacity) boxes.push(el('div', { class: 'ov-box empty' }));
   return el('button', {
-    class: `slot ${s.status} ${state}`.trim(),
+    class: `ov-slot dslot h-${s.half.toLowerCase()} ${s.status} ${state}`.trim(),
     disabled: !action,
     title: (names.length ? '已登記：' + names.join('、') : '還沒有人登記') + (mine?.note ? `\n我的備註：${mine.note}` : '') + (hint ? '\n' + hint : ''),
     onclick: action,
   },
-    el('span', { class: 'half' }, HALF[s.half]),
-    tag && el('span', { class: 'tag' }, tag),
-    s.status === 'closed' ? el('small', {}, '不開放') : el('small', { class: 'cnt' }, el('span', { class: 'cnt-pre' }, '已登記 '), `${ls.length}/${s.capacity}`),
-    names.length > 0 && el('small', { class: 'names' }, names.join('、')));
+    el('div', { class: 'ov-head' }, el('span', {}, HALF[s.half]),
+      el('span', { class: 'ov-cnt' + (ls.length > s.capacity ? ' over' : '') }, s.status === 'closed' ? `不開放・${ls.length}/${s.capacity}` : `${ls.length}/${s.capacity}`)),
+    tag && el('span', { class: 'dtag' }, tag),
+    boxes);
 }
 
 /** 列表模式：每個時段一列，看得到所有人 */
@@ -626,7 +635,7 @@ function viewMine() {
     S.myLeaves.length ? myList : el('p', { class: 'muted' }, '這個月還沒有登記請假。'),
     canEdit && S.myLeaves.some(l => !l.by_admin) && el('p', { class: 'muted small' }, '備註直接修改，離開輸入框就會儲存。'));
 
-  const main = S.mineView === 'list' ? doctorTable(canEdit) : calendar(doctorCell);
+  const main = S.mineView === 'list' ? doctorTable(canEdit) : calendar(doctorCell, null, { split: true });
   return el('div', {}, statusBanner(p), rules, viewBar, el('div', { class: 'two-col' }, main, panel));
 }
 
