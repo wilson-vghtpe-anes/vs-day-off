@@ -157,6 +157,10 @@ await click('button.mini', '設為假日');                                     
 await page.evaluate(() => { const s = document.querySelectorAll('.slot.admin.open select')[0]; s.value = 'closed'; s.dispatchEvent(new Event('change')); });  // 1/4 上午不開放
 await settle();
 await shot('03-admin-slots');
+ok(await page.evaluate(() => {
+  const am = document.querySelector('.slot.admin.h-am.open'), pm = document.querySelector('.slot.admin.h-pm.open');
+  return am && pm && getComputedStyle(am).backgroundColor !== getComputedStyle(pm).backgroundColor;
+}), '時段設定：上午、下午底色不同');
 
 console.log('[管理員代為登記既有請假（草稿階段）]');
 await tab('代為登記');
@@ -245,6 +249,21 @@ t = await text();
 ok(['家庭因素（小孩生病）', '出國開會', '公假'].every(w => t.includes(w)), '請假總覽：管理員看得到所有備註');
 ok(t.includes('共 7 人次：本人登記 5、管理員登記 2'), '總覽統計：7 人次（本人 5、管理員 2）');
 ok(t.includes('本月沒有請假的醫師') && t.includes('黃丙'), '列出沒有請假的醫師');
+const ovSlot = (date, half) => page.evaluate((date, half) => {
+  const day = [...document.querySelectorAll('.cal.split .day')].find(d => d.querySelector('.day-num').textContent === date);
+  const s = day?.querySelector(`.ov-slot.h-${half}`);
+  return s && { boxes: s.querySelectorAll('.ov-box').length, empty: s.querySelectorAll('.ov-box.empty').length, over: s.querySelectorAll('.ov-box.over').length, text: s.innerText };
+}, date, half);
+ok(await page.evaluate(() => !!document.querySelector('.cal.split .day .ov-slot.h-am + .ov-slot.h-pm')), '總覽是月曆，每天上午、下午左右並排');
+let ov = await ovSlot('1/4', 'pm');
+ok(ov.boxes === 1 && ov.empty === 0 && ov.text.includes('陳甲') && ov.text.includes('家庭因素（小孩生病）'), '1/4 下午（上限 1）：1 格，填入陳甲＋小字備註');
+ov = await ovSlot('1/11', 'am');
+ok(ov.boxes === 1 && ov.empty === 1, '沒人請假的時段：上限 1 → 1 個空格');
+ov = await ovSlot('1/6', 'am');
+ok(ov.text.includes('陳甲') && ov.text.includes('出國開會'), '1/6 上午：管理員登記的陳甲＋出國開會');
+await click('.card .seg button', '列表');
+ok(await page.evaluate(() => !!document.querySelector('main table.tbl')), '可切換成列表');
+await click('.card .seg button', '月曆');
 await shot('08-admin-overview');
 await tab('代為登記');
 await page.evaluate(() => {
@@ -263,6 +282,10 @@ await page.evaluate(() => [...document.querySelectorAll('.name-tag')].find(x => 
 ok((await lastToast()).includes('備註已儲存') && (await text()).includes('預排休假（已核准）'), '管理員修改備註');
 await page.evaluate(() => { window.prompt = () => null; });
 await shot('09-admin-keyin-over');
+await tab('請假總覽');
+ov = await ovSlot('1/4', 'pm');
+ok(ov.boxes === 2 && ov.over === 1 && ov.text.includes('黃丙') && ov.text.includes('預排休假（已核准）'), '超過上限：1/4 下午多 1 格標紅（黃丙＋備註）');
+await shot('09b-admin-overview-over');
 await tab('月份設定');
 await click('.st-btn', '已截止');
 await tab('編輯紀錄');

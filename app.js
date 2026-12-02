@@ -107,6 +107,7 @@ const S = {
   mineView: 'cal',     // 我的請假：'cal' 月曆 / 'list' 列表
   listFilter: 'active',
   ovFilter: 'active',
+  ovView: 'cal',       // 請假總覽：'cal' 月曆 / 'list' 列表
   audit: [], auditScope: 'period',
   tab: 'mine',
 };
@@ -386,8 +387,8 @@ function statusBanner(p) {
     p.note && el('div', { class: 'note' }, '📢 ', p.note));
 }
 
-/** 月曆：每週一列（週一～週五），每天上午／下午兩格 */
-function calendar(cellFn, dayExtraFn) {
+/** 月曆：每週一列（週一～週五），每天上午／下午兩格；split = 上午、下午左右並排 */
+function calendar(cellFn, dayExtraFn, { split = false } = {}) {
   const days = new Map();
   for (const s of S.slots) {
     if (!days.has(s.work_date)) days.set(s.work_date, {});
@@ -395,7 +396,7 @@ function calendar(cellFn, dayExtraFn) {
   }
   const p = period();
   const firstDow = (new Date(Date.UTC(p.year, p.month - 1, 1)).getUTCDay() + 6) % 7; // 週一=0
-  const grid = el('div', { class: 'cal' },
+  const grid = el('div', { class: 'cal' + (split ? ' split' : '') },
     ['一', '二', '三', '四', '五'].map((w, i) => el('div', { class: 'cal-head', style: `grid-column:${i + 1};grid-row:1` }, `週${w}`)));
   for (const [date, halves] of [...days.entries()].sort()) {
     const d = parseDate(date);
@@ -744,7 +745,7 @@ async function updateSlots(ids, patch) {
 function adminCell(s) {
   if (!s) return el('div', { class: 'slot none' });
   const n = leavesAt(s.id).length;
-  return el('div', { class: `slot admin ${s.status}` + (n > s.capacity ? ' over' : '') },
+  return el('div', { class: `slot admin ${s.status} h-${s.half.toLowerCase()}` + (n > s.capacity ? ' over' : '') },
     el('span', { class: 'half' }, HALF[s.half]),
     el('select', { onchange: (e) => updateSlots([s.id], { status: e.target.value }) },
       Object.entries(SLOT_STATUS).map(([k, v]) => el('option', { value: k, selected: s.status === k }, v))),
@@ -934,6 +935,28 @@ function exportByDoctor() {
   downloadCsv(`請假名單_${p.year}-${String(p.month).padStart(2, '0')}.csv`, rows);
 }
 
+/** 總覽月曆的一個時段：上限幾人就畫幾個空格，依登記先後填入醫師（備註用小字）；超過上限的另外加格子標紅 */
+function overviewCell(s) {
+  if (!s) return el('div', { class: 'ov-slot none' });
+  const cls = `ov-slot h-${s.half.toLowerCase()} ${s.status}`;
+  if (s.status === 'holiday') return el('div', { class: cls }, el('div', { class: 'ov-head' }, HALF[s.half]), el('div', { class: 'ov-off' }, '假日'));
+  const ls = leavesAt(s.id);
+  const n = Math.max(s.capacity, ls.length);
+  return el('div', { class: cls },
+    el('div', { class: 'ov-head' }, el('span', {}, HALF[s.half]),
+      el('span', { class: 'ov-cnt' + (ls.length > s.capacity ? ' over' : '') }, s.status === 'closed' ? `不開放・${ls.length}/${s.capacity}` : `${ls.length}/${s.capacity}`)),
+    Array.from({ length: n }, (_, i) => {
+      const l = ls[i];
+      if (!l) return el('div', { class: 'ov-box empty' });
+      return el('div', {
+        class: 'ov-box' + (l.by_admin ? ' admin' : '') + (i >= s.capacity ? ' over' : ''),
+        title: (l.by_admin ? '管理員代為登記' : '本人登記') + `・${fmtTime(l.created_at)}` + (i >= s.capacity ? '\n（超過上限）' : ''),
+      },
+        el('span', { class: 'ov-name' }, l.by_admin && '🔒', docName(l.doctor_id)),
+        l.note && el('small', { class: 'ov-note' }, l.note));
+    }));
+}
+
 function viewAdminOverview() {
   const p = period();
   if (!p) return emptyState('請先在「月份設定」建立月份。');
@@ -941,17 +964,9 @@ function viewAdminOverview() {
   const rows = S.slots.filter(s => s.status !== 'holiday' && (S.ovFilter === 'all' || leavesAt(s.id).length));
   const docs = S.doctors.filter(d => d.is_doctor && d.active);
   const none = docs.filter(d => !S.leaves.some(l => l.doctor_id === d.id));
+  const asCal = S.ovView !== 'list';
 
-  return el('div', {}, statusBanner(p),
-    el('section', { class: 'card' },
-      el('h3', {}, `各時段請假（共 ${S.leaves.length} 人次：本人登記 ${S.leaves.length - nAdmin}、管理員登記 ${nAdmin}）`,
-        el('span', { class: 'right' },
-          el('select', { onchange: (e) => { S.ovFilter = e.target.value; rerenderView(); } },
-            el('option', { value: 'active', selected: S.ovFilter === 'active' }, '只看有人請假的時段'),
-            el('option', { value: 'all', selected: S.ovFilter === 'all' }, '全部時段')),
-          el('button', { onclick: exportDetail }, '匯出明細 CSV'),
-          el('button', { onclick: exportByDoctor }, '匯出每人名單 CSV'))),
-      rows.length === 0 ? el('p', { class: 'muted' }, '還沒有人請假。') :
+  const table = rows.length === 0 ? el('p', { class: 'muted' }, '還沒有人請假。') :
         el('table', { class: 'tbl' },
           el('thead', {}, el('tr', {}, ['時段', '已登記／上限', '請假的人（依登記先後；小字為備註）'].map(h => el('th', {}, h)))),
           el('tbody', {}, rows.map(s => {
@@ -960,8 +975,24 @@ function viewAdminOverview() {
               el('td', { class: 'nowrap' }, slotLabel(s), s.status === 'closed' && el('small', { class: 'muted' }, '（不開放）')),
               el('td', { class: 'nowrap' }, `${ls.length} / ${s.capacity}`),
               el('td', {}, ls.map(l => leaveTag(l, { showNote: true }))));
-          }))),
-      el('p', { class: 'muted small' }, '底色：黃＝超過上限（管理員代為登記）；灰＝已額滿。名牌上停一下可看登記時間。')),
+          })));
+
+  return el('div', {}, statusBanner(p),
+    el('section', { class: 'card' },
+      el('h3', {}, `各時段請假（共 ${S.leaves.length} 人次：本人登記 ${S.leaves.length - nAdmin}、管理員登記 ${nAdmin}）`,
+        el('span', { class: 'right' },
+          el('div', { class: 'seg' },
+            el('button', { class: asCal ? 'active' : '', onclick: () => { S.ovView = 'cal'; rerenderView(); } }, '月曆'),
+            el('button', { class: asCal ? '' : 'active', onclick: () => { S.ovView = 'list'; rerenderView(); } }, '列表')),
+          !asCal && el('select', { onchange: (e) => { S.ovFilter = e.target.value; rerenderView(); } },
+            el('option', { value: 'active', selected: S.ovFilter === 'active' }, '只看有人請假的時段'),
+            el('option', { value: 'all', selected: S.ovFilter === 'all' }, '全部時段')),
+          el('button', { onclick: exportDetail }, '匯出明細 CSV'),
+          el('button', { onclick: exportByDoctor }, '匯出每人名單 CSV'))),
+      asCal
+        ? [calendar(overviewCell, null, { split: true }),
+          el('p', { class: 'muted small' }, '每個時段的空格數＝上限；依登記先後填入。🔒＝管理員登記，小字為備註。紅框＝超過上限（管理員代為登記）。')]
+        : [table, el('p', { class: 'muted small' }, '底色：黃＝超過上限（管理員代為登記）；灰＝已額滿。名牌上停一下可看登記時間。')]),
     el('section', { class: 'card' },
       el('h3', {}, `本月沒有請假的醫師（${none.length} / ${docs.length}）`),
       el('p', { class: 'small' }, none.length ? none.map(d => d.name).join('、') : '每位醫師都有請假。')));

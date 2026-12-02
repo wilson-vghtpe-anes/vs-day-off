@@ -13,6 +13,10 @@
   --warn: #9a6700;
   --warn-soft: #fff6db;
   --admin: #7c3aed;
+  --am: #b45309;        /* 上午：暖色 */
+  --am-soft: #fff4dd;
+  --pm: #1d5fbf;        /* 下午：冷色 */
+  --pm-soft: #e7f0fd;
   --radius: 10px;
   font-family: system-ui, -apple-system, "Segoe UI", "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
   color: var(--text);
@@ -135,7 +139,41 @@ button.slot:disabled { opacity: 1; }
 .slot.admin .cap input { width: 52px; padding: 2px 4px; font-size: 12px; }
 .slot.admin.closed select { background: #eceef1; }
 .slot.admin.holiday { border-style: dashed; }
-.slot.admin.over { border-color: var(--warn); background: var(--warn-soft); }
+/* 時段設定：上午／下午用不同底色（不開放＝灰底，但保留左側色條） */
+.slot.admin.h-am { border-left: 4px solid var(--am); }
+.slot.admin.h-pm { border-left: 4px solid var(--pm); }
+.slot.admin.h-am.open { background: var(--am-soft); }
+.slot.admin.h-pm.open { background: var(--pm-soft); }
+.slot.admin.h-am .half { color: var(--am); }
+.slot.admin.h-pm .half { color: var(--pm); }
+.slot.admin.holiday { border-left-width: 1px; }
+.slot.admin.over.over.over { border-color: var(--warn); background: var(--warn-soft); }   /* 人數超過上限：蓋過上下午底色 */
+
+/* ── 請假總覽月曆：每天左右分上午／下午，每時段畫「上限」個格子 ── */
+.cal.split { grid-template-columns: repeat(5, minmax(190px, 1fr)); }
+.cal.split .day { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; align-content: start; }
+.cal.split .day-head { grid-column: 1 / -1; }
+.ov-slot { border: 1px solid var(--line); border-radius: 6px; padding: 4px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.ov-slot.none { visibility: hidden; }
+.ov-slot.h-am { background: var(--am-soft); border-top: 3px solid var(--am); }
+.ov-slot.h-pm { background: var(--pm-soft); border-top: 3px solid var(--pm); }
+.ov-slot.closed { background: #eceef1; }
+.ov-slot.holiday { background: transparent; border-style: dashed; border-top-width: 1px; }
+.ov-head { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; font-size: 12px; font-weight: 700; }
+.ov-slot.h-am .ov-head > span:first-child { color: var(--am); }
+.ov-slot.h-pm .ov-head > span:first-child { color: var(--pm); }
+.ov-cnt { color: var(--muted); font-weight: normal; white-space: nowrap; }
+.ov-cnt.over { color: var(--bad); font-weight: 700; }
+.ov-off { font-size: 12px; color: var(--muted); }
+.ov-box {
+  background: #fff; border: 1px solid #cfd5dc; border-radius: 4px; min-height: 24px; padding: 1px 5px;
+  font-size: 13px; line-height: 1.35; display: flex; flex-direction: column; justify-content: center; min-width: 0;
+}
+.ov-box.empty { border-style: dashed; background: rgba(255, 255, 255, .55); }
+.ov-box.admin { background: #f7f2ff; border-color: #dccdfb; }
+.ov-box.over { border-color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }
+.ov-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-note { font-size: 11px; color: #5b4a86; line-height: 1.25; overflow-wrap: anywhere; }
 
 /* ── 名牌、圖例 ── */
 .standing { font-size: 11.5px; font-weight: 600; border-radius: 99px; padding: 0 7px; white-space: nowrap; }
