@@ -1,4 +1,4 @@
-// 主治醫師排休抽籤 — 前端（純靜態網頁，資料與權限都在 Supabase）
+// 主治醫師排休登記 — 前端（純靜態網頁，資料與權限都在 Supabase）
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { SUPABASE_URL, SUPABASE_ANON_KEY, LOGIN_EMAIL_DOMAIN } from './config.js';
 
@@ -8,7 +8,7 @@ import { SUPABASE_URL, SUPABASE_ANON_KEY, LOGIN_EMAIL_DOMAIN } from './config.js
 
 const HALF = { AM: '上午', PM: '下午' };
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
-const PERIOD_STATUS = { draft: '草稿', open: '開放放籤', closed: '已截止', published: '已公布結果' };
+const PERIOD_STATUS = { draft: '草稿', open: '開放登記', closed: '已截止' };
 const SLOT_STATUS = { open: '開放', closed: '不開放', holiday: '假日' };
 
 /** 建立 DOM 元素：el('div', {class:'x', onclick}, '文字', child, [陣列]) */
@@ -98,30 +98,34 @@ const S = {
   me: null, doctors: [], docById: new Map(),
   periods: [], pid: null,
   slots: [], slotById: new Map(),
-  myBids: [],          // 資料庫裡我的籤 [{slot_id, ticket_no}]
-  myList: [],          // 編輯中的籤序（slot_id 陣列，第 k 個 = k 號籤）
-  stale: [],           // 已被關閉、儲存時會移除的時段
-  myFixed: [],         // 管理員幫我預排的請假（占用 1..k 號）
-  allBids: [],         // 所有人已儲存的籤（公開）
-  othersBySlot: new Map(), // slot_id → 其他醫師的籤（依籤號排序）
-  bidsAt: null,        // 放籤資料最後更新時間
-  mineView: 'cal',     // 我的放籤：'cal' 月曆 / 'list' 列表
+  leaves: [],          // 本月所有人的請假（period_leaves；備註只有本人和管理員拿得到，其他人是 null）
+  bySlot: new Map(),   // slot_id → 該時段的請假（依登記先後）
+  myLeaves: [],        // 我的請假（依日期）
+  sel: [],             // 月曆上選取、還沒送出登記的時段
+  draftNote: '',       // 登記時要附的備註
+  leavesAt: null,      // 請假資料最後更新時間
+  mineView: 'cal',     // 我的請假：'cal' 月曆 / 'list' 列表
   listFilter: 'active',
-  results: [], audit: [], auditScope: 'period',
-  tab: 'mine', dragIdx: null,
+  ovFilter: 'active',
+  audit: [], auditScope: 'period',
+  tab: 'mine',
 };
 
 const period = () => S.periods.find(p => p.id === S.pid) || null;
-const ticketCount = () => S.slots.filter(s => s.status !== 'holiday').length;
 const isAdmin = () => !!S.me?.is_admin;
 const docName = (id) => S.docById.get(id)?.name ?? '（已刪除）';
-// 我自己放的籤（不含預排），且時段仍開放
-const savedOpenList = () => S.myBids.filter(b => !b.fixed).map(b => b.slot_id).filter(id => S.slotById.get(id)?.status === 'open');
-const isDirty = () => S.stale.length > 0 || JSON.stringify(S.myList) !== JSON.stringify(savedOpenList());
 const editable = () => period()?.status === 'open';
+const leavesAt = (slotId) => S.bySlot.get(slotId) || [];
+const myLeaveAt = (slotId) => S.myLeaves.find(l => l.slot_id === slotId);
+const slotFull = (s) => leavesAt(s.id).length >= s.capacity;
+const slotKey = (id) => { const s = S.slotById.get(id); return s ? s.work_date + s.half : ''; };
+const bySlotDate = (a, b) => slotKey(a).localeCompare(slotKey(b));
+/** 醫師現在可以自己登記這個時段嗎 */
+const canPick = (s) => !!s && s.status === 'open' && !myLeaveAt(s.id) && !slotFull(s);
+const hasUnsent = () => editable() && S.sel.length > 0;
 
 window.addEventListener('beforeunload', (e) => {
-  if (S.me && editable() && isDirty()) { e.preventDefault(); e.returnValue = ''; }
+  if (S.me && hasUnsent()) { e.preventDefault(); e.returnValue = ''; }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -130,7 +134,7 @@ window.addEventListener('beforeunload', (e) => {
 
 function renderSetupNeeded() {
   document.getElementById('app').replaceChildren(el('div', { class: 'auth-card' },
-    el('h1', {}, '主治醫師排休抽籤'),
+    el('h1', {}, '主治醫師排休登記'),
     el('p', { class: 'warn' }, '尚未設定 Supabase 連線。請編輯 config.js，填入 SUPABASE_URL 與 SUPABASE_ANON_KEY（見 README.md）。')));
 }
 
@@ -167,7 +171,7 @@ function renderAuth() {
     el('p', { class: 'muted small' }, '第一次登入：密碼是管理員給的預設密碼（麻專字號 6 碼），登入後需先修改密碼。', el('br'), '忘記密碼請找管理員重設。'));
 
   document.getElementById('app').replaceChildren(el('div', { class: 'auth-card' },
-    el('h1', {}, '🗓️ 主治醫師排休抽籤'), form));
+    el('h1', {}, '🗓️ 主治醫師排休登記'), form));
   code.focus();
 }
 
@@ -203,6 +207,7 @@ function renderChangePassword(forced) {
   old.focus();
 }
 
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 載入資料
 // ═══════════════════════════════════════════════════════════════════════════
@@ -222,7 +227,7 @@ async function boot() {
       el('button', { onclick: () => sb.auth.signOut() }, '登出')));
     return;
   }
-  S.tab = S.me.is_doctor ? 'mine' : 'a-period';   // 純管理帳號沒有「我的放籤」
+  S.tab = S.me.is_doctor ? 'mine' : 'a-period';   // 純管理帳號沒有「我的請假」
   if (S.me.must_change_password) return renderChangePassword(true);
   await act(loadAll);
   renderApp();
@@ -247,54 +252,53 @@ async function loadAll() {
 
 async function loadPeriod() {
   const p = period();
-  S.slots = []; S.slotById = new Map(); S.myBids = []; S.myList = []; S.stale = [];
-  S.results = []; setAllBids([]);
+  S.slots = []; S.slotById = new Map(); S.sel = []; S.draftNote = '';
+  setLeaves([]);
   if (!p) return;
-  const [slots, bids] = await Promise.all([
+  const [slots, leaves] = await Promise.all([
     q(sb.from('slots').select('*').eq('period_id', p.id).order('work_date').order('half')),
-    fetchBids(p.id),
+    fetchLeaves(p.id),
   ]);
   S.slots = slots;
   S.slotById = new Map(slots.map(s => [s.id, s]));
-  setAllBids(bids);
-  S.myList = savedOpenList();
-  S.stale = p.status === 'open' ? S.myBids.filter(b => !b.fixed).map(b => b.slot_id).filter(id => S.slotById.get(id)?.status !== 'open') : [];
-  if (isAdmin() || p.status === 'published') {
-    S.results = await fetchAll(() => sb.from('results').select('*').eq('period_id', p.id).order('slot_id').order('rank'));
-  }
+  setLeaves(leaves);
 }
 
-const fetchBids = (pid) =>
-  fetchAll(() => sb.from('bids').select('slot_id, doctor_id, ticket_no, fixed, note').eq('period_id', pid).order('slot_id').order('doctor_id'));
+const fetchLeaves = async (pid) => (await q(sb.rpc('period_leaves', { p_period: pid }))) || [];
 
-function setAllBids(bids) {
-  S.allBids = bids;
-  S.myBids = bids.filter(b => b.doctor_id === S.me.id).sort((a, b) => a.ticket_no - b.ticket_no);
-  S.myFixed = S.myBids.filter(b => b.fixed);
-  S.othersBySlot = new Map();
-  for (const b of bids) {
-    if (b.doctor_id === S.me.id) continue;
-    if (!S.othersBySlot.has(b.slot_id)) S.othersBySlot.set(b.slot_id, []);
-    S.othersBySlot.get(b.slot_id).push(b);
+/** 放入請假資料；回傳因為已額滿／已登記而從「選取」中移除的時段數 */
+function setLeaves(rows) {
+  S.leaves = rows;
+  S.bySlot = new Map();
+  for (const l of rows) {
+    if (!S.bySlot.has(l.slot_id)) S.bySlot.set(l.slot_id, []);
+    S.bySlot.get(l.slot_id).push(l);
   }
-  for (const arr of S.othersBySlot.values()) arr.sort((a, b) => a.ticket_no - b.ticket_no);
-  S.bidsAt = new Date();
+  S.myLeaves = rows.filter(l => l.doctor_id === S.me?.id).sort((a, b) => bySlotDate(a.slot_id, b.slot_id));
+  S.leavesAt = new Date();
+  const before = S.sel.length;
+  S.sel = S.sel.filter(id => canPick(S.slotById.get(id)));
+  return before - S.sel.length;
 }
 
-/** 只更新別人的籤（不動自己還沒儲存的籤序） */
-async function refreshBids() {
+/** 只更新請假名單（不動選取中的時段與備註） */
+async function refreshLeaves() {
   const p = period();
-  if (!p) return;
-  setAllBids(await fetchBids(p.id));
+  if (!p) return 0;
+  return setLeaves(await fetchLeaves(p.id));
 }
 
-// 開放放籤期間，每 20 秒自動更新別人的籤
+// 開放登記期間，每 20 秒自動更新名額
 setInterval(async () => {
-  if (!S.me || S.tab !== 'mine' || !editable() || document.hidden || S.dragIdx != null) return;
+  if (!S.me || S.tab !== 'mine' || !editable() || document.hidden) return;
   if (document.body.classList.contains('busy')) return;
   const f = document.activeElement;
-  if (f && f.tagName === 'INPUT' && document.getElementById('view')?.contains(f)) return;
-  try { await refreshBids(); rerenderView(); } catch (e) { console.warn('自動更新失敗', e); }
+  if (f && /^(INPUT|TEXTAREA|SELECT)$/.test(f.tagName) && document.getElementById('view')?.contains(f)) return;
+  try {
+    const dropped = await refreshLeaves();
+    rerenderView();
+    if (dropped) toast(`有 ${dropped} 個你選取的時段剛剛額滿，已從選取中移除`, 'err');
+  } catch (e) { console.warn('自動更新失敗', e); }
 }, 20000);
 
 async function reload() {
@@ -306,45 +310,39 @@ async function reload() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const TABS = [
-  ['mine', '我的放籤', () => !!S.me?.is_doctor],
-  ['results', '抽籤結果', () => isAdmin() || period()?.status === 'published'],
+  ['mine', '我的請假', () => !!S.me?.is_doctor],
   ['a-period', '月份設定', isAdmin],
   ['a-slots', '時段設定', isAdmin],
-  ['a-fixed', '預排請假', isAdmin],
-  ['a-bids', '放籤總覽', isAdmin],
-  ['a-draw', '抽籤', isAdmin],
+  ['a-keyin', '代為登記', isAdmin],
+  ['a-overview', '請假總覽', isAdmin],
   ['a-doctors', '醫師名單', isAdmin],
   ['a-audit', '編輯紀錄', isAdmin],
 ];
+
+const leaveUnsent = (what) => !hasUnsent() || confirm(`選取的 ${S.sel.length} 個時段還沒按「登記請假」送出，確定要${what}？`);
 
 function renderApp() {
   if (!TABS.some(([k, , show]) => k === S.tab && show())) S.tab = TABS.find(([, , show]) => show())[0];
 
   const periodSelect = el('select', {
     onchange: async (e) => {
-      if (editable() && isDirty() && !confirm('籤序尚未儲存，確定要切換月份？')) { e.target.value = S.pid; return; }
+      if (!leaveUnsent('切換月份')) { e.target.value = S.pid; return; }
       S.pid = e.target.value;
       localStorage.setItem('leave.pid', S.pid);
       if (await act(loadPeriod)) renderApp();
     },
   }, S.periods.length
-    ? S.periods.map(p => el('option', { value: p.id, selected: p.id === S.pid }, `${periodLabel(p)}・${PERIOD_STATUS[p.status]}`))
+    ? S.periods.map(p => el('option', { value: p.id, selected: p.id === S.pid }, `${periodLabel(p)}・${PERIOD_STATUS[p.status] ?? p.status}`))
     : el('option', {}, '（尚無月份）'));
 
   const header = el('header', { class: 'top' },
-    el('div', { class: 'brand' }, '🗓️ 主治醫師排休抽籤'),
+    el('div', { class: 'brand' }, '🗓️ 主治醫師排休登記'),
     el('div', { class: 'top-right' },
       periodSelect,
       el('button', { class: 'ghost', title: '重新整理', onclick: reload }, '↻'),
       el('span', { class: 'me' }, S.me.name, isAdmin() && el('span', { class: 'badge admin' }, '管理員')),
-      el('button', { class: 'ghost', onclick: () => {
-        if (editable() && isDirty() && !confirm('籤序尚未儲存，確定要離開去改密碼？')) return;
-        renderChangePassword(false);
-      } }, '修改密碼'),
-      el('button', { class: 'ghost', onclick: async () => {
-        if (editable() && isDirty() && !confirm('籤序尚未儲存，確定要登出？')) return;
-        await sb.auth.signOut();
-      } }, '登出')));
+      el('button', { class: 'ghost', onclick: () => { if (leaveUnsent('離開去改密碼')) renderChangePassword(false); } }, '修改密碼'),
+      el('button', { class: 'ghost', onclick: async () => { if (leaveUnsent('登出')) await sb.auth.signOut(); } }, '登出')));
 
   const nav = el('nav', { class: 'tabs' },
     TABS.filter(([, , show]) => show()).map(([k, label]) =>
@@ -357,12 +355,10 @@ function renderView() {
   try {
     switch (S.tab) {
       case 'mine': return viewMine();
-      case 'results': return viewResults();
       case 'a-period': return viewAdminPeriod();
       case 'a-slots': return viewAdminSlots();
-      case 'a-fixed': return viewAdminFixed();
-      case 'a-bids': return viewAdminBids();
-      case 'a-draw': return viewAdminDraw();
+      case 'a-keyin': return viewAdminKeyin();
+      case 'a-overview': return viewAdminOverview();
       case 'a-doctors': return viewAdminDoctors();
       case 'a-audit': return viewAdminAudit();
     }
@@ -381,13 +377,12 @@ const emptyState = (text) => el('div', { class: 'empty' }, text);
 
 function statusBanner(p) {
   const text = {
-    draft: '此月份還在草稿階段，醫師看不到。',
-    open: '開放放籤中：請選擇想請假的時段並排好順序，記得按「儲存」。',
-    closed: '放籤已截止，等待抽籤與公布結果。',
-    published: '結果已公布。',
-  }[p.status];
+    draft: '此月份還在草稿階段，醫師看不到。（管理員可以先代為登記既有的請假）',
+    open: '開放登記中：點選想請假的時段，按「登記請假」送出。先登記先得，額滿為止。',
+    closed: '登記已截止，不能再自行登記或取消；需要更改請洽管理員。',
+  }[p.status] ?? '';
   return el('div', { class: `banner st-${p.status}` },
-    el('strong', {}, `${periodLabel(p)}・${PERIOD_STATUS[p.status]}`), '　', text,
+    el('strong', {}, `${periodLabel(p)}・${PERIOD_STATUS[p.status] ?? p.status}`), '　', text,
     p.note && el('div', { class: 'note' }, '📢 ', p.note));
 }
 
@@ -413,336 +408,225 @@ function calendar(cellFn, dayExtraFn) {
   return el('div', { class: 'cal-wrap' }, grid);
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// 醫師：我的放籤
-// ═══════════════════════════════════════════════════════════════════════════
-
-const myResultFor = (slotId) => S.results.find(r => r.slot_id === slotId && r.doctor_id === S.me.id);
-
-const myFixedFor = (slotId) => S.myFixed.find(b => b.slot_id === slotId);
-
-/** 我在某時段的籤號：預排用固定號碼；自己放的 = 預排張數 + 清單位置 */
-function myTicketFor(slotId) {
-  const f = myFixedFor(slotId);
-  if (f) return f.ticket_no;
-  if (editable()) { const i = S.myList.indexOf(slotId); return i >= 0 ? S.myFixed.length + i + 1 : null; }
-  return S.myBids.find(b => b.slot_id === slotId)?.ticket_no ?? null;
+/** 時段範圍（不含假日）；half = ALL / AM / PM */
+function slotsInRange(from, to, half) {
+  const t = to || from;
+  return S.slots.filter(s => s.work_date >= from && s.work_date <= t && s.status !== 'holiday' && (half === 'ALL' || s.half === half));
 }
 
-function togglePick(slotId) {
-  if (myFixedFor(slotId)) return toast('這是管理員幫你預排的請假，已自動占用籤號，不能取消（請洽管理員）', 'err');
-  const i = S.myList.indexOf(slotId);
-  if (i >= 0) S.myList.splice(i, 1);
-  else {
-    if (S.myFixed.length + S.myList.length >= ticketCount()) return toast(`籤已用完（每人 ${ticketCount()} 張）`, 'err');
-    S.myList.push(slotId);
-  }
+/** 本月第一天、最後一天（日期輸入框的範圍） */
+function monthBounds(p) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    first: `${p.year}-${pad(p.month)}-01`,
+    last: `${p.year}-${pad(p.month)}-${pad(new Date(Date.UTC(p.year, p.month, 0)).getUTCDate())}`,
+  };
+}
+
+const halfSelect = () => el('select', {}, el('option', { value: 'ALL' }, '全天'), el('option', { value: 'AM' }, '上午'), el('option', { value: 'PM' }, '下午'));
+
+/** 請假者名牌：🔒 = 管理員登記；備註只有本人／管理員拿得到（其他人 note 是 null） */
+function leaveTag(l, { showNote = false, extra = null } = {}) {
+  const me = l.doctor_id === S.me.id;
+  return el('span', {
+    class: 'name-tag' + (me ? ' me' : '') + (l.by_admin ? ' st-admin' : ''),
+    title: (l.by_admin ? '管理員代為登記' : '本人登記') + `・${fmtTime(l.created_at)}` + (l.note ? `\n備註：${l.note}` : ''),
+  }, l.by_admin && '🔒', docName(l.doctor_id), showNote && l.note && el('small', { class: 'note-txt' }, l.note), extra);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 醫師：我的請假
+// ═══════════════════════════════════════════════════════════════════════════
+
+function toggleSel(slotId) {
+  const i = S.sel.indexOf(slotId);
+  if (i >= 0) S.sel.splice(i, 1);
+  else if (canPick(S.slotById.get(slotId))) S.sel.push(slotId);
   rerenderView();
 }
 
-function moveItem(from, to) {
-  if (to < 0 || to >= S.myList.length || from === to) return;
-  const [x] = S.myList.splice(from, 1);
-  S.myList.splice(to, 0, x);
-  rerenderView();
-}
-
-async function saveMine() {
+async function submitSel() {
+  const ids = [...S.sel].sort(bySlotDate);
+  if (!ids.length) return;
   const ok = await act(async () => {
-    await q(sb.rpc('set_my_bids', { p_period: S.pid, p_slots: S.myList }));
-    await loadPeriod();
+    await q(sb.rpc('register_my_leaves', { p_period: S.pid, p_slots: ids, p_note: S.draftNote.trim() }));
+    S.sel = []; S.draftNote = '';
+    await refreshLeaves();
   });
-  if (ok) { toast('已儲存籤序'); rerenderView(); }
+  if (ok) toast(`已登記 ${ids.length} 個時段`);
+  else try { await refreshLeaves(); } catch { /* 錯誤訊息已顯示 */ }   // 讓畫面顯示最新名額
+  rerenderView();
 }
 
-/**
- * 某時段的競爭狀況：用我「目前編輯中」的籤號，對照別人「已儲存」的籤。
- * 門檻 = 別人之中第 N 小的籤號（N = 上限）。我的號碼 < 門檻 → 目前排得進去；= 門檻 → 同號抽籤；> 門檻 → 候補。
- */
-function slotInfo(s) {
-  const others = S.othersBySlot.get(s.id) || [];
-  const cap = s.capacity;
-  const mine = myTicketFor(s.id);
-  const mineFixed = !!myFixedFor(s.id);
-  // 預排請假先占名額，剩下的名額才比籤號
-  const fixedCount = others.filter(b => b.fixed).length + (mineFixed ? 1 : 0);
-  const normal = others.filter(b => !b.fixed);
-  const capLeft = cap - fixedCount;
-  const cutoff = capLeft > 0 && normal.length >= capLeft ? normal[capLeft - 1].ticket_no : null;
-  const status = mineFixed ? 'fixed'
-    : mine ? (capLeft <= 0 ? 'out' : standing(mine, normal.map(b => b.ticket_no), capLeft)) : null;
-  return { slotId: s.id, others, normal, cap, capLeft, fixedCount, mine, mineFixed, cutoff, status };
-}
-
-/** 籤號 no 在其他號碼 rest 之中的處境：safe 排得進去 / tie 同號要抽 / out 候補 */
-function standing(no, rest, cap) {
-  const better = rest.filter(x => x < no).length;
-  const tied = rest.filter(x => x === no).length;
-  if (better + tied + 1 <= cap) return 'safe';
-  if (better >= cap) return 'out';
-  return 'tie';
-}
-const STANDING = { safe: '目前排得進', tie: '同號要抽籤', out: '目前候補', fixed: '🔒 預排請假' };
-
-function cutoffText(info) {
-  const pre = info.fixedCount ? `預排 ${info.fixedCount}・` : '';
-  if (info.cap === 0) return '上限 0 人';
-  if (info.capLeft <= 0) return `${pre}名額已被預排占滿`;
-  // 別人還沒把名額填滿 → 對我來說有空位
-  if (info.cutoff == null) return `${pre}有空位（別人 ${info.normal.length + info.fixedCount - (info.mineFixed ? 1 : 0)}/${info.cap}）`;
-  return `${pre}門檻 #${info.cutoff}`;
-}
-
-/** 放籤者名單（含我目前的籤號）：預排在前，其餘依籤號排序並標示誰排得進去 */
-function bidChips(info) {
-  const all = info.others.map(b => ({ name: docName(b.doctor_id), no: b.ticket_no, fixed: b.fixed, note: b.note, me: false }));
-  if (info.mine) all.push({ name: S.me.name, no: info.mine, fixed: info.mineFixed, note: myFixedFor(info.slotId)?.note, me: true });
-  all.sort((a, b) => (b.fixed - a.fixed) || a.no - b.no || (a.me - b.me));
-  const capLeft = info.cap - all.filter(x => x.fixed).length;
-  const normalNos = all.filter(x => !x.fixed).map(x => x.no);
-  return all.map(x => {
-    let st = 'fixed';
-    if (!x.fixed) {
-      const rest = [...normalNos]; rest.splice(rest.indexOf(x.no), 1);
-      st = capLeft <= 0 ? 'out' : standing(x.no, rest, capLeft);
-    }
-    return el('span', { class: `name-tag st-${st}` + (x.me ? ' me' : ''), title: x.fixed ? `管理員預排請假${x.note ? '：' + x.note : ''}` : STANDING[st] },
-      x.fixed && '🔒', x.name, el('small', {}, x.fixed ? '預排' : `#${x.no}`));
+async function cancelMine(slotIds) {
+  const labels = slotIds.map(id => slotLabel(S.slotById.get(id))).join('、');
+  if (!confirm(`取消 ${labels} 的請假登記？\n（取消後名額會釋出，別人可能馬上登記走）`)) return;
+  const ok = await act(async () => {
+    await q(sb.rpc('cancel_my_leaves', { p_period: S.pid, p_slots: slotIds }));
+    await refreshLeaves();
   });
+  if (ok) toast('已取消登記');
+  rerenderView();
+}
+
+async function saveNote(doctorId, slotId, note) {
+  const ok = await act(async () => {
+    await q(sb.rpc('set_leave_note', { p_doctor: doctorId, p_slot: slotId, p_note: note.trim() }));
+    await refreshLeaves();
+  });
+  if (ok) toast('備註已儲存');
+  rerenderView();
 }
 
 function doctorCell(s) {
   if (!s) return el('div', { class: 'slot none' });
-  const ticket = myTicketFor(s.id);
-  const res = myResultFor(s.id);
   if (s.status === 'holiday') return el('div', { class: 'slot holiday' }, el('span', { class: 'half' }, HALF[s.half]), el('small', {}, '放假'));
-  const mineFixed = myFixedFor(s.id);
-  if (s.status === 'closed') {
-    return el('div', { class: 'slot closed' + (ticket ? ' picked' : '') + (mineFixed ? ' st-fixed' : '') },
-      el('span', { class: 'half' }, HALF[s.half]), el('small', {}, '不開放'),
-      ticket && el('span', { class: 'ticket' }, `#${ticket}`),
-      mineFixed && el('span', { class: 'standing st-fixed' }, STANDING.fixed));
+  const ls = leavesAt(s.id);
+  const mine = myLeaveAt(s.id);
+  const picked = S.sel.includes(s.id);
+  const full = ls.length >= s.capacity;
+  const canEdit = editable();
+
+  let state = '', tag = null, action = null, hint = '';
+  if (mine) {
+    state = mine.by_admin ? 'mine admin-leave' : 'mine';
+    tag = mine.by_admin ? '🔒 已登記' : '✔ 已登記';
+    if (canEdit && !mine.by_admin) { action = () => cancelMine([s.id]); hint = '（點一下取消登記）'; }
+    if (mine.by_admin) hint = '（管理員登記，不能自行取消）';
+  } else if (picked) {
+    state = 'picked'; tag = '已選取'; action = () => toggleSel(s.id); hint = '（點一下取消選取）';
+  } else if (s.status === 'open' && full) {
+    state = 'full'; tag = '額滿';
+  } else if (s.status === 'open' && canEdit) {
+    action = () => toggleSel(s.id); hint = '（點一下選取）';
   }
-  const info = slotInfo(s);
-  const names = [...info.others.map(b => `${docName(b.doctor_id)} ${b.fixed ? '（預排）' : '#' + b.ticket_no}`), ticket && `我 #${ticket}${mineFixed ? '（預排）' : ''}`].filter(Boolean);
+  const names = ls.map(l => docName(l.doctor_id) + (l.by_admin ? '🔒' : ''));
   return el('button', {
-    class: 'slot open' + (ticket ? ' picked' : '') + (res ? (res.won ? ' won' : ' lost') : (info.status ? ` st-${info.status}` : '')),
-    disabled: !editable() || !!mineFixed,
-    title: (names.length ? '已放籤：' + names.join('、') : '還沒有人放籤')
-      + (mineFixed ? `\n管理員預排請假${mineFixed.note ? '：' + mineFixed.note : ''}` : editable() ? (ticket ? '\n（點一下取消）' : '\n（點一下放籤）') : ''),
-    onclick: () => togglePick(s.id),
+    class: `slot ${s.status} ${state}`.trim(),
+    disabled: !action,
+    title: (names.length ? '已登記：' + names.join('、') : '還沒有人登記') + (mine?.note ? `\n我的備註：${mine.note}` : '') + (hint ? '\n' + hint : ''),
+    onclick: action,
   },
     el('span', { class: 'half' }, HALF[s.half]),
-    ticket && el('span', { class: 'ticket' }, `#${ticket}`),
-    el('small', {}, `上限 ${s.capacity}・${info.others.length + (ticket ? 1 : 0)} 人`),
-    el('small', { class: 'cut' }, cutoffText(info)),
-    res ? el('span', { class: 'res' }, res.won ? '✅ 獲准' : '✖ 未獲准')
-      : info.status && el('span', { class: `standing st-${info.status}` }, STANDING[info.status]));
+    tag && el('span', { class: 'tag' }, tag),
+    s.status === 'closed' ? el('small', {}, '不開放') : el('small', { class: 'cnt' }, el('span', { class: 'cnt-pre' }, '已登記 '), `${ls.length}/${s.capacity}`),
+    names.length > 0 && el('small', { class: 'names' }, names.join('、')));
 }
 
-/** 列表模式：每個時段一列，看得到所有人的籤 */
-function slotTable(canEdit) {
-  const rows = S.slots.filter(s => s.status === 'open')
-    .filter(s => S.listFilter === 'all' || S.othersBySlot.has(s.id) || myTicketFor(s.id));
-  if (!rows.length) return el('p', { class: 'muted card' }, '還沒有人放籤。切換到「全部時段」可以從這裡放籤。');
-  return el('div', { class: 'card table-card' }, el('table', { class: 'tbl bids-tbl' },
-    el('thead', {}, el('tr', {}, ['時段', '上限', '門檻', '已放籤（籤號小→大）', '我', ''].map(h => el('th', {}, h)))),
+/** 列表模式：每個時段一列，看得到所有人 */
+function doctorTable(canEdit) {
+  const rows = S.slots.filter(s => s.status !== 'holiday')
+    .filter(s => S.listFilter === 'all' ? (s.status === 'open' || leavesAt(s.id).length) : (leavesAt(s.id).length || S.sel.includes(s.id)));
+  if (!rows.length) return el('p', { class: 'muted card' }, '還沒有人登記。切換到「全部時段」可以從這裡選取。');
+  return el('div', { class: 'card table-card' }, el('table', { class: 'tbl' },
+    el('thead', {}, el('tr', {}, ['時段', '已登記／上限', '請假的人（依登記先後）', ''].map(h => el('th', {}, h)))),
     el('tbody', {}, rows.map(s => {
-      const info = slotInfo(s);
-      const res = myResultFor(s.id);
-      return el('tr', { class: info.mine ? 'mine' : '' },
+      const ls = leavesAt(s.id);
+      const mine = myLeaveAt(s.id);
+      const picked = S.sel.includes(s.id);
+      let btn = null;
+      if (mine) btn = canEdit && !mine.by_admin ? el('button', { class: 'mini danger', onclick: () => cancelMine([s.id]) }, '取消登記') : el('span', { class: 'muted small' }, mine.by_admin ? '🔒' : '');
+      else if (picked) btn = el('button', { class: 'mini', onclick: () => toggleSel(s.id) }, '取消選取');
+      else if (s.status === 'closed') btn = el('span', { class: 'muted small' }, '不開放');
+      else if (slotFull(s)) btn = el('span', { class: 'muted small' }, '額滿');
+      else if (canEdit) btn = el('button', { class: 'mini', onclick: () => toggleSel(s.id) }, '選取');
+      return el('tr', { class: (mine ? 'mine' : '') + (picked ? ' picked' : '') },
         el('td', { class: 'nowrap' }, slotLabel(s)),
-        el('td', {}, s.capacity),
-        el('td', { class: 'nowrap' }, cutoffText(info)),
-        el('td', {}, bidChips(info)),
-        el('td', { class: 'nowrap' }, info.mine ? [`#${info.mine} `,
-          res ? el('span', {}, res.won ? '✅ 獲准' : '✖ 未獲准') : el('span', { class: `standing st-${info.status}` }, STANDING[info.status])] : ''),
-        el('td', {}, info.mineFixed ? el('span', { class: 'muted small' }, '🔒') :
-          canEdit && el('button', { class: 'mini' + (info.mine ? ' danger' : ''), onclick: () => togglePick(s.id) }, info.mine ? '取消' : '放籤')));
+        el('td', { class: 'nowrap' }, `${ls.length} / ${s.capacity}`),
+        el('td', {}, ls.map(l => leaveTag(l, { showNote: true }))),
+        el('td', { class: 'nowrap' }, btn));
     }))));
 }
 
 function viewMine() {
   const p = period();
   if (!p) return emptyState(isAdmin() ? '還沒有月份，請到「月份設定」建立。' : '目前沒有開放的月份。');
-  const T = ticketCount();
   const canEdit = editable();
 
   const rules = el('div', { class: 'rules' },
-    `本月共有 ${T} 個上班時段（平日上午／下午），每人 ${T} 張籤，編號 1～${T}。`,
+    '點選想請假的時段（可多選），可以填備註（原因），再按右側「登記請假」送出。',
     el('br'),
-    '點選想請假的時段即可放籤；右側清單的順序就是籤號（第 1 個用 1 號籤）。每個時段由號碼小的人優先，同號時抽籤決定。',
+    el('strong', {}, '先登記先得：'), '每個時段有人數上限，額滿就不能再登記。開放期間可以自行取消，取消後名額會釋出。',
     el('br'),
-    el('strong', {}, '所有人已儲存的籤都公開。'),
-    '「門檻 #k」＝別人之中排在第 N 名（N＝上限）的籤號：你的號碼比 k 小就排得進去，等於 k 要和同號的人抽籤，比 k 大就是候補。',
-    canEdit && '別人在截止前隨時可能調整，請留意更新。',
+    '🔒 備註只有你自己和管理員看得到；其他醫師只看得到誰在哪個時段請假。',
     el('br'),
-    '🔒 預排請假：管理員登記的已知請假，一定請到並先占用該時段名額；會依日期先後用掉該醫師最小的號碼。',
-    S.myFixed.length > 0 && el('strong', {}, ` 你有 ${S.myFixed.length} 個預排請假，已用掉 ${S.myFixed.length === 1 ? '#1' : `#1～#${S.myFixed.length}`}，你自己放的籤從 #${S.myFixed.length + 1} 開始。`));
+    '🔒 管理員登記：管理員幫你輸入的既有請假（預排休假、公假等），不受人數上限限制，不能自行取消（請洽管理員）。');
 
   const viewBar = el('div', { class: 'view-bar' },
     el('div', { class: 'seg' },
       el('button', { class: S.mineView === 'cal' ? 'active' : '', onclick: () => { S.mineView = 'cal'; rerenderView(); } }, '月曆'),
-      el('button', { class: S.mineView === 'list' ? 'active' : '', onclick: () => { S.mineView = 'list'; rerenderView(); } }, '列表（看所有人的籤）')),
+      el('button', { class: S.mineView === 'list' ? 'active' : '', onclick: () => { S.mineView = 'list'; rerenderView(); } }, '列表（看所有人）')),
     S.mineView === 'list' && el('select', { onchange: (e) => { S.listFilter = e.target.value; rerenderView(); } },
-      el('option', { value: 'active', selected: S.listFilter === 'active' }, '只看有人放籤的時段'),
+      el('option', { value: 'active', selected: S.listFilter === 'active' }, '只看有人請假的時段'),
       el('option', { value: 'all', selected: S.listFilter === 'all' }, '全部時段')),
-    el('span', { class: 'muted small' }, `籤況更新於 ${S.bidsAt ? S.bidsAt.toLocaleTimeString('zh-TW', { hour12: false }) : '-'}`,
+    el('span', { class: 'muted small' }, `名額更新於 ${S.leavesAt ? S.leavesAt.toLocaleTimeString('zh-TW', { hour12: false }) : '-'}`,
       canEdit && '（每 20 秒自動更新）'),
-    el('button', { class: 'mini', onclick: async () => { if (await act(refreshBids)) rerenderView(); } }, '↻ 更新籤況'),
+    el('button', { class: 'mini', onclick: async () => { if (await act(refreshLeaves)) rerenderView(); } }, '↻ 更新名額'),
     el('span', { class: 'legend small' },
-      el('span', { class: 'standing st-safe' }, STANDING.safe), el('span', { class: 'standing st-tie' }, STANDING.tie), el('span', { class: 'standing st-out' }, STANDING.out)));
+      el('span', { class: 'lg mine' }, '✔ 已登記'), el('span', { class: 'lg picked' }, '已選取'), el('span', { class: 'lg full' }, '額滿')));
 
-  // 右側籤序清單：預排（鎖定）在最前，接著自己放的
-  const K = S.myFixed.length;
-  const fixedItems = S.myFixed.map(b => {
-    const s = S.slotById.get(b.slot_id);
-    const res = myResultFor(b.slot_id);
-    return el('li', { class: 'fixed' + (res ? (res.won ? ' won' : ' lost') : '') },
-      el('span', { class: 'ticket' }, `#${b.ticket_no}`),
+  // 右側：登記表單 + 我的請假
+  let regBox = null;
+  if (canEdit) {
+    const { first, last } = monthBounds(p);
+    const from = el('input', { type: 'date', min: first, max: last, value: first });
+    const to = el('input', { type: 'date', min: first, max: last, title: '迄日（只有一天可空白）' });
+    const half = halfSelect();
+    const selIds = [...S.sel].sort(bySlotDate);
+    regBox = el('div', { class: 'reg-box' },
+      el('h3', {}, '登記請假'),
+      selIds.length
+        ? el('div', { class: 'sel-list' }, selIds.map(id => el('span', { class: 'name-tag picked' }, slotLabel(S.slotById.get(id)),
+          el('button', { class: 'chip-x', title: '取消選取', onclick: () => toggleSel(id) }, '✕'))))
+        : el('p', { class: 'muted small' }, '在月曆上點選想請假的時段（可多選），或用下方「選一段期間」。'),
+      el('textarea', {
+        rows: 2, maxlength: '200', class: 'note-box', placeholder: '備註／原因（選填）',
+        oninput: (e) => { S.draftNote = e.target.value; },
+      }, S.draftNote),
+      el('p', { class: 'muted small' }, '🔒 備註只有你自己和管理員看得到。'),
+      el('div', { class: 'panel-actions' },
+        el('button', { class: 'primary', disabled: !selIds.length, onclick: submitSel }, selIds.length ? `登記請假（${selIds.length} 個時段）` : '登記請假'),
+        selIds.length > 0 && el('button', { onclick: () => { S.sel = []; rerenderView(); } }, '清除選取')),
+      el('details', { class: 'range' }, el('summary', {}, '選一段期間'),
+        el('div', { class: 'row' }, from, '～', to, half,
+          el('button', {
+            onclick: () => {
+              if (to.value && to.value < from.value) return toast('迄日不可早於起日', 'err');
+              const range = slotsInRange(from.value, to.value, half.value);
+              const add = range.filter(s => canPick(s) && !S.sel.includes(s.id));
+              const skipped = range.filter(s => !canPick(s) && !S.sel.includes(s.id)).length;
+              S.sel.push(...add.map(s => s.id));
+              rerenderView();
+              toast(`加入選取 ${add.length} 個時段` + (skipped ? `（${skipped} 個額滿／不開放／已登記，略過）` : ''), add.length ? 'ok' : 'err');
+            },
+          }, '加入選取'))));
+  }
+
+  const myList = el('ul', { class: 'leave-list' }, S.myLeaves.map(l => {
+    const s = S.slotById.get(l.slot_id);
+    const own = !l.by_admin;
+    return el('li', { class: l.by_admin ? 'admin-leave' : '' },
       el('div', { class: 'label-wrap' },
-        el('div', { class: 'label' }, slotLabel(s)),
-        el('div', { class: 'sub' }, el('span', { class: 'standing st-fixed' }, STANDING.fixed), b.note && el('small', { class: 'muted' }, b.note))),
-      el('span', { class: 'muted small', title: '管理員預排，無法自行修改' }, '🔒'));
-  });
-  const ids = canEdit ? S.myList : S.myBids.filter(b => !b.fixed).map(b => b.slot_id);
-  const mineNormal = S.myBids.filter(b => !b.fixed);
-  const list = el('ol', { class: 'ticket-list' }, fixedItems, ids.map((id, i) => {
-    const s = S.slotById.get(id);
-    const res = myResultFor(id);
-    const info = s && s.status === 'open' ? slotInfo(s) : null;
-    const ticketNo = canEdit ? K + i + 1 : mineNormal[i].ticket_no;
-    return el('li', {
-      draggable: canEdit,
-      ondragstart: () => { S.dragIdx = i; },
-      ondragend: () => { S.dragIdx = null; },
-      ondragover: (e) => { if (canEdit) { e.preventDefault(); e.currentTarget.classList.add('drag-over'); } },
-      ondragleave: (e) => e.currentTarget.classList.remove('drag-over'),
-      ondrop: (e) => { e.preventDefault(); const from = S.dragIdx; S.dragIdx = null; moveItem(from, i); },
-      class: res ? (res.won ? 'won' : 'lost') : '',
-    },
-      canEdit
-        ? el('input', {
-          type: 'number', class: 'no-input', min: String(K + 1), max: String(K + ids.length), value: String(ticketNo), title: '輸入號碼可直接改成幾號籤',
-          onchange: (e) => {
-            const n = Math.min(Math.max(parseInt(e.target.value, 10) || ticketNo, K + 1), K + ids.length);
-            if (n === ticketNo) e.target.value = ticketNo; else moveItem(i, n - K - 1);
-          },
-        })
-        : el('span', { class: 'ticket' }, `#${ticketNo}`),
-      el('div', { class: 'label-wrap' },
-        el('div', { class: 'label' }, slotLabel(s)),
-        el('div', { class: 'sub' },
-          info && el('small', { class: 'muted' }, cutoffText(info)),
-          res ? el('span', { class: 'res' }, res.won ? '獲准' : '未獲准', res.by_lottery && ' 🎲')
-            : info?.status && el('span', { class: `standing st-${info.status}` }, STANDING[info.status]))),
-      canEdit && el('span', { class: 'ops' },
-        el('button', { title: `移到最前（${K + 1} 號）`, disabled: i === 0, onclick: () => moveItem(i, 0) }, '⤒'),
-        el('button', { title: '往前', disabled: i === 0, onclick: () => moveItem(i, i - 1) }, '↑'),
-        el('button', { title: '往後', disabled: i === ids.length - 1, onclick: () => moveItem(i, i + 1) }, '↓'),
-        el('button', { title: '移除', class: 'del', onclick: () => togglePick(id) }, '✕')));
+        el('div', { class: 'label' }, slotLabel(s),
+          l.by_admin && el('span', { class: 'standing st-admin', title: '管理員代為登記（不能自行取消）' }, '🔒 管理員登記'),
+          s?.status === 'closed' && el('span', { class: 'muted small' }, '（不開放時段）')),
+        canEdit && own
+          ? el('input', {
+            class: 'note-input', value: l.note || '', maxlength: '200', placeholder: '備註（選填）',
+            onchange: (e) => saveNote(S.me.id, l.slot_id, e.target.value),
+          })
+          : l.note && el('div', { class: 'sub muted' }, '備註：', l.note)),
+      canEdit && own && el('button', { class: 'mini danger', onclick: () => cancelMine([l.slot_id]) }, '取消'));
   }));
 
-  const dirty = canEdit && isDirty();
   const panel = el('aside', { class: 'panel' },
-    el('h3', {}, '我的籤序', el('span', { class: 'muted' }, `　已用 ${K + ids.length} / ${T} 張`)),
-    S.stale.length > 0 && el('p', { class: 'warn small' },
-      `有 ${S.stale.length} 個你放過籤的時段已被管理員關閉（${S.stale.map(id => slotLabel(S.slotById.get(id))).join('、')}），儲存後會移除並重新編號。`),
-    K + ids.length ? list : el('p', { class: 'muted' }, canEdit ? '還沒有放籤。點左邊的時段開始。' : '這個月沒有放籤。'),
-    canEdit && el('div', { class: 'panel-actions' },
-      el('button', { class: 'primary', disabled: !dirty, onclick: saveMine }, dirty ? '儲存籤序' : '已儲存'),
-      el('button', { disabled: !dirty, onclick: () => { S.myList = savedOpenList(); S.stale = []; rerenderView(); } }, '還原'),
-      dirty && el('span', { class: 'unsaved' }, '● 尚未儲存（別人看到的是你上次儲存的籤）')),
-    canEdit && el('p', { class: 'muted small' }, '改號碼：直接在左邊的數字輸入幾號，或拖曳、用 ⤒ ↑ ↓ 調整；其他籤會自動前後移。'));
+    regBox,
+    el('h3', {}, '我的請假', el('span', { class: 'muted' }, `　${S.myLeaves.length} 個時段`)),
+    S.myLeaves.length ? myList : el('p', { class: 'muted' }, '這個月還沒有登記請假。'),
+    canEdit && S.myLeaves.some(l => !l.by_admin) && el('p', { class: 'muted small' }, '備註直接修改，離開輸入框就會儲存。'));
 
-  const main = S.mineView === 'list' ? slotTable(canEdit) : calendar(doctorCell);
+  const main = S.mineView === 'list' ? doctorTable(canEdit) : calendar(doctorCell);
   return el('div', {}, statusBanner(p), rules, viewBar, el('div', { class: 'two-col' }, main, panel));
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 抽籤結果
-// ═══════════════════════════════════════════════════════════════════════════
-
-function resultsBySlot() {
-  const m = new Map();
-  for (const r of S.results) {
-    if (!m.has(r.slot_id)) m.set(r.slot_id, []);
-    m.get(r.slot_id).push(r);
-  }
-  for (const arr of m.values()) arr.sort((a, b) => a.rank - b.rank);
-  return [...m.entries()]
-    .map(([sid, rows]) => ({ slot: S.slotById.get(sid), rows }))
-    .filter(x => x.slot)
-    .sort((a, b) => (a.slot.work_date + a.slot.half).localeCompare(b.slot.work_date + b.slot.half));
-}
-
-function exportResults() {
-  const p = period();
-  const rows = [['日期', '時段', '上限', '順位', '醫師', '籤號', '結果', '預排請假', '同號抽籤決定']];
-  for (const { slot, rows: rs } of resultsBySlot()) {
-    for (const r of rs) rows.push([slot.work_date, HALF[slot.half], slot.capacity, r.rank, docName(r.doctor_id), r.ticket_no, r.won ? '獲准' : '未獲准', r.fixed ? '是' : '', r.by_lottery ? '是' : '']);
-  }
-  downloadCsv(`排休結果_${p.year}-${String(p.month).padStart(2, '0')}.csv`, rows);
-}
-
-function exportByDoctor() {
-  const p = period();
-  const rows = [['醫師', '獲准時段數', '獲准時段']];
-  for (const d of S.doctors.filter(d => d.is_doctor)) {
-    const won = S.results.filter(r => r.doctor_id === d.id && r.won).map(r => S.slotById.get(r.slot_id)).filter(Boolean)
-      .sort((a, b) => (a.work_date + a.half).localeCompare(b.work_date + b.half));
-    if (!d.active && !won.length) continue;
-    rows.push([d.name, won.length, won.map(slotLabel).join('、')]);
-  }
-  downloadCsv(`排休名單_${p.year}-${String(p.month).padStart(2, '0')}.csv`, rows);
-}
-
-function viewResults() {
-  const p = period();
-  if (!p) return emptyState('還沒有月份。');
-  if (!p.drawn_at) return el('div', {}, statusBanner(p), emptyState('這個月份還沒抽籤。'));
-
-  const nameTag = (r) => el('span', { class: 'name-tag' + (r.doctor_id === S.me.id ? ' me' : '') + (r.fixed ? ' st-fixed' : '') },
-    r.fixed && '🔒', docName(r.doctor_id), el('small', {}, r.fixed ? '預排' : `#${r.ticket_no}`),
-    r.by_lottery && el('span', { title: '同號抽籤決定' }, '🎲'));
-
-  const mine = S.results.filter(r => r.doctor_id === S.me.id).sort((a, b) => a.ticket_no - b.ticket_no);
-  const mySection = el('section', { class: 'card' },
-    el('h3', {}, '我的結果'),
-    mine.length
-      ? el('table', { class: 'tbl' },
-        el('thead', {}, el('tr', {}, ['籤號', '時段', '結果', '順位／上限'].map(h => el('th', {}, h)))),
-        el('tbody', {}, mine.map(r => {
-          const s = S.slotById.get(r.slot_id);
-          return el('tr', { class: r.won ? 'won' : 'lost' },
-            el('td', {}, `#${r.ticket_no}`), el('td', {}, slotLabel(s)),
-            el('td', {}, r.won ? '✅ 獲准' : '✖ 未獲准', r.by_lottery && ' 🎲', r.fixed && '（🔒 預排）'),
-            el('td', {}, `${r.rank} / ${s?.capacity ?? '-'}`));
-        })))
-      : el('p', { class: 'muted' }, '你這個月沒有放籤。'),
-    el('p', { class: 'muted small' }, '🎲 表示與他人同號，由抽籤決定。🔒 表示管理員預排的已知請假。'));
-
-  const all = el('section', { class: 'card' },
-    el('h3', {}, '全體結果',
-      isAdmin() && el('span', { class: 'right' },
-        el('button', { onclick: exportResults }, '匯出明細 CSV'),
-        el('button', { onclick: exportByDoctor }, '匯出每人名單 CSV'))),
-    el('table', { class: 'tbl' },
-      el('thead', {}, el('tr', {}, ['時段', '上限', '獲准', '未獲准（依順位）'].map(h => el('th', {}, h)))),
-      el('tbody', {}, resultsBySlot().map(({ slot, rows }) => el('tr', {},
-        el('td', { class: 'nowrap' }, slotLabel(slot)),
-        el('td', {}, slot.capacity),
-        el('td', {}, rows.filter(r => r.won).map(nameTag)),
-        el('td', {}, rows.filter(r => !r.won).map(nameTag)))))));
-
-  const seedInfo = el('details', { class: 'card small' },
-    el('summary', {}, `抽籤時間 ${fmtTime(p.drawn_at)}・如何驗證抽籤公正？`),
-    el('p', {}, '同一時段同號的人，依 md5(「種子:時段ID:醫師ID」) 由小到大排序。種子在抽籤時由資料庫隨機產生，並記錄在編輯紀錄中，任何人都可用相同算式驗算。'),
-    el('p', {}, '種子：', el('code', {}, p.draw_seed)));
-
-  return el('div', {}, statusBanner(p),
-    !isAdmin() || p.status === 'published' ? null : el('p', { class: 'warn' }, '⚠ 結果尚未公布，只有管理員看得到。'),
-    S.me.is_doctor && mySection, all, seedInfo);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -770,22 +654,20 @@ function viewAdminPeriod() {
     el('div', { class: 'row' }, y, '年', m, '每時段上限', cap, '人',
       el('button', {
         class: 'primary', onclick: async () => {
-          let newId;
           const ok = await act(async () => {
-            newId = await q(sb.rpc('create_period', { p_year: +y.value, p_month: +m.value, p_capacity: +cap.value }));
+            const newId = await q(sb.rpc('create_period', { p_year: +y.value, p_month: +m.value, p_capacity: +cap.value }));
             S.pid = newId; localStorage.setItem('leave.pid', newId);
             await loadAll();
           });
-          if (ok) { toast('已建立月份（草稿），請到「時段設定」標記國定假日'); renderApp(); }
+          if (ok) { toast('已建立月份（草稿）：請到「時段設定」標記國定假日，到「代為登記」輸入既有請假'); renderApp(); }
         },
       }, '建立')),
-    el('p', { class: 'muted small' }, '會自動產生該月每個週一～週五的上午／下午時段。建立後為「草稿」，醫師看不到；設定好假日再開放。'));
+    el('p', { class: 'muted small' }, '會自動產生該月每個週一～週五的上午／下午時段。建立後為「草稿」，醫師看不到；設定好假日、輸入既有請假後再開放登記。'));
 
   const p = period();
   if (!p) return el('div', {}, create);
 
-  const T = ticketCount();
-  const flow = ['draft', 'open', 'closed', 'published'];
+  const flow = ['draft', 'open', 'closed'];
   const statusBtns = el('div', { class: 'status-flow' }, flow.map((st, i) => [
     i > 0 && el('span', { class: 'arrow' }, '→'),
     el('button', {
@@ -793,28 +675,27 @@ function viewAdminPeriod() {
       disabled: p.status === st,
       onclick: () => {
         const warn = {
-          open: p.drawn_at ? '重新開放放籤會作廢目前的抽籤結果，確定？' : '開放後醫師即可放籤，確定？',
-          draft: p.drawn_at ? '退回草稿會作廢目前的抽籤結果，且醫師看不到此月份，確定？' : '退回草稿後醫師看不到此月份，確定？',
-          closed: p.status === 'published' ? '取消公布？醫師將看不到結果。' : '截止後醫師不能再修改籤序，確定？',
-          published: '公布後所有醫師都看得到結果，確定？',
+          draft: '退回草稿後醫師看不到此月份，確定？',
+          open: '開放後醫師即可登記請假（先登記先得），確定？',
+          closed: '截止後醫師不能再自行登記、取消或修改備註（管理員仍可代為登記／取消），確定？',
         }[st];
-        if (st === 'published' && !p.drawn_at) return toast('尚未抽籤，不能公布', 'err');
         if (confirm(warn)) updatePeriod({ status: st }, `狀態已改為「${PERIOD_STATUS[st]}」`);
       },
     }, PERIOD_STATUS[st])]));
 
   const defCap = el('input', { type: 'number', min: '0', value: String(p.default_capacity), style: 'width:5em' });
-  const note = el('textarea', { rows: 2, placeholder: '例如：放籤截止時間 4/20 23:59' }, p.note);
+  const note = el('textarea', { rows: 2, placeholder: '例如：登記截止時間 4/20 23:59' }, p.note);
+  const nWork = S.slots.filter(s => s.status !== 'holiday').length;
 
   const settings = el('section', { class: 'card' },
     el('h3', {}, `${periodLabel(p)} 設定`),
     el('div', { class: 'field' }, el('label', {}, '狀態'), statusBtns),
-    el('div', { class: 'field' }, el('label', {}, '籤數'), `每人 ${T} 張（非假日時段數 = 平日上班天數 × 2，依「時段設定」自動計算）`),
+    el('div', { class: 'field' }, el('label', {}, '時段'), `本月 ${nWork} 個上班時段（平日上午／下午，不含假日），目前共 ${S.leaves.length} 人次請假`),
     el('div', { class: 'field' }, el('label', {}, '每時段上限'),
       el('div', { class: 'row' }, defCap, '人',
         el('button', {
           onclick: async () => {
-            if (!confirm(`把本月所有時段的上限都設成 ${defCap.value} 人？（個別時段的設定會被覆蓋）`)) return;
+            if (!confirm(`把本月所有時段的上限都設成 ${defCap.value} 人？（個別時段的設定會被覆蓋；已登記的請假不受影響）`)) return;
             const ok = await act(async () => {
               await q(sb.rpc('set_all_capacity', { p_period: p.id, p_capacity: +defCap.value }));
               await loadAll();
@@ -828,7 +709,7 @@ function viewAdminPeriod() {
     el('div', { class: 'field danger-zone' }, el('label', {}, '刪除'),
       el('button', {
         class: 'danger', onclick: async () => {
-          if (!confirm(`確定刪除 ${periodLabel(p)}？所有時段、放籤與抽籤結果都會一併刪除（編輯紀錄會保留）。`)) return;
+          if (!confirm(`確定刪除 ${periodLabel(p)}？所有時段與請假登記都會一併刪除（編輯紀錄會保留）。`)) return;
           if (prompt(`請輸入「${p.year}-${p.month}」確認刪除`) !== `${p.year}-${p.month}`) return toast('未刪除');
           const ok = await act(async () => {
             await q(sb.from('periods').delete().eq('id', p.id));
@@ -856,53 +737,49 @@ async function updateSlots(ids, patch) {
       S.slotById.set(r.id, r);
     }
   });
-  if (ok) rerenderView();
+  rerenderView();   // 失敗時也重畫，把下拉選單恢復成原本的值
+  return ok;
 }
 
 function adminCell(s) {
   if (!s) return el('div', { class: 'slot none' });
-  return el('div', { class: `slot admin ${s.status}` },
+  const n = leavesAt(s.id).length;
+  return el('div', { class: `slot admin ${s.status}` + (n > s.capacity ? ' over' : '') },
     el('span', { class: 'half' }, HALF[s.half]),
     el('select', { onchange: (e) => updateSlots([s.id], { status: e.target.value }) },
       Object.entries(SLOT_STATUS).map(([k, v]) => el('option', { value: k, selected: s.status === k }, v))),
-    s.status === 'open' && el('label', { class: 'cap' }, '上限',
+    s.status !== 'holiday' && el('label', { class: 'cap' }, '上限',
       el('input', {
         type: 'number', min: '0', value: String(s.capacity),
         onchange: (e) => {
-          const n = parseInt(e.target.value, 10);
-          if (!(n >= 0)) { e.target.value = s.capacity; return toast('上限須為 0 以上的整數', 'err'); }
-          updateSlots([s.id], { capacity: n });
+          const v = parseInt(e.target.value, 10);
+          if (!(v >= 0)) { e.target.value = s.capacity; return toast('上限須為 0 以上的整數', 'err'); }
+          updateSlots([s.id], { capacity: v });
         },
-      })));
+      })),
+    n > 0 && el('small', { class: 'cnt' }, `已登記 ${n} 人`));
 }
 
 function viewAdminSlots() {
   const p = period();
   if (!p) return emptyState('請先在「月份設定」建立月份。');
-  const T = ticketCount();
   const dayToggle = (date, halves, allHoliday) => el('button', {
-    class: 'mini', title: allHoliday ? '恢復為上班日' : '整天設為假日（不計入籤數）',
+    class: 'mini', title: allHoliday ? '恢復為上班日' : '整天設為假日',
     onclick: () => updateSlots(['AM', 'PM'].map(h => halves[h]?.id).filter(Boolean), { status: allHoliday ? 'open' : 'holiday' }),
   }, allHoliday ? '取消假日' : '設為假日');
 
   return el('div', {}, statusBanner(p),
     el('div', { class: 'rules' },
-      `每人籤數：${T} 張（目前非假日時段 ${T} 個）。`, el('br'),
-      '「假日」＝國定假日等不用上班的日子，不計入籤數；「不開放」＝要上班但不開放請假，仍計入籤數。修改會立即儲存。',
-      p.status !== 'draft' && el('span', { class: 'warn' }, el('br'), '⚠ 此月份已開放／截止，修改時段會影響醫師已放的籤（關閉的時段不參加抽籤）。')),
+      '「假日」＝國定假日等不用上班的日子；「不開放」＝要上班但醫師不能自行登記（管理員仍可代為登記）。修改會立即儲存。',
+      el('br'), '已有人請假的時段不能直接設為假日（請先到「代為登記」取消）。調低上限不會取消已登記的請假，只是之後不能再登記。'),
     calendar(adminCell, dayToggle));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 管理員：預排請假（已知請假的醫師）
+// 管理員：代為登記（既有請假：預排休假、公假等）
 // ═══════════════════════════════════════════════════════════════════════════
 
 const HALF_INPUT = { '全天': 'ALL', '整天': 'ALL', '上午': 'AM', '下午': 'PM', AM: 'AM', PM: 'PM', ALL: 'ALL' };
-
-function slotsInRange(from, to, half) {
-  const t = to || from;
-  return S.slots.filter(s => s.work_date >= from && s.work_date <= t && s.status !== 'holiday' && (half === 'ALL' || s.half === half));
-}
 
 /** 解析日期：2027-01-05、2027/1/5、1/5（用目前月份的年） */
 function parseDay(str, p) {
@@ -914,201 +791,180 @@ function parseDay(str, p) {
   return null;
 }
 
-async function setFixed(doctorId, slotIds, on, note = '') {
+async function adminSetLeaves(doctorId, slotIds, on, note = '') {
   return act(async () => {
-    await q(sb.rpc('set_fixed_leaves', { p_period: S.pid, p_doctor: doctorId, p_slots: slotIds, p_on: on, p_note: note }));
-    await refreshBids();
-    S.myList = S.myList.filter(id => !myFixedFor(id));
+    await q(sb.rpc('admin_set_leaves', { p_period: S.pid, p_doctor: doctorId, p_slots: slotIds, p_on: on, p_note: note }));
+    await refreshLeaves();
   });
 }
 
-function viewAdminFixed() {
+/** 超過上限的時段（代為登記不受上限限制，提醒管理員） */
+const overSlots = (ids) => ids.map(id => S.slotById.get(id)).filter(s => s && leavesAt(s.id).length > s.capacity);
+
+async function editNoteByAdmin(l) {
+  const v = prompt(`${docName(l.doctor_id)} ${slotLabel(S.slotById.get(l.slot_id))} 的備註（最多 200 字，空白＝清除）：`, l.note || '');
+  if (v == null) return;
+  await saveNote(l.doctor_id, l.slot_id, v);
+}
+
+function viewAdminKeyin() {
   const p = period();
   if (!p) return emptyState('請先在「月份設定」建立月份。');
-  const locked = !!p.drawn_at;
-  const pad = (n) => String(n).padStart(2, '0');
-  const first = `${p.year}-${pad(p.month)}-01`;
-  const last = `${p.year}-${pad(p.month)}-${pad(new Date(Date.UTC(p.year, p.month, 0)).getUTCDate())}`;
+  const { first, last } = monthBounds(p);
 
   const docSel = el('select', {}, el('option', { value: '' }, '選擇醫師'),
     S.doctors.filter(d => d.active && d.is_doctor).map(d => el('option', { value: d.id }, d.name)));
   const from = el('input', { type: 'date', min: first, max: last, value: first });
   const to = el('input', { type: 'date', min: first, max: last, title: '迄日（只有一天可空白）' });
-  const half = el('select', {}, el('option', { value: 'ALL' }, '全天'), el('option', { value: 'AM' }, '上午'), el('option', { value: 'PM' }, '下午'));
-  const note = el('input', { placeholder: '備註（例如：出國開會）', style: 'width:14em' });
-  const bulk = el('textarea', { rows: 4, placeholder: `一行一筆：姓名, 日期或起訖, 全天/上午/下午, 備註\n王大明, ${p.month}/5, 全天, 出國開會\n李小華, ${p.month}/12~${p.month}/14, 上午, 公假` });
+  const half = halfSelect();
+  const note = el('input', { placeholder: '備註／原因（例如：預排休假、公假）', maxlength: '200', style: 'width:18em' });
+  const bulk = el('textarea', { rows: 4, placeholder: `一行一筆：姓名, 日期或起訖, 全天/上午/下午, 備註\n王大明, ${p.month}/5, 全天, 預排休假\n李小華, ${p.month}/12~${p.month}/14, 上午, 公假` });
 
   const add = el('section', { class: 'card' },
-    el('h3', {}, '新增預排請假'),
+    el('h3', {}, '代為登記既有請假'),
     el('p', { class: 'muted small' },
-      '已知要請假的醫師（例如出國開會、公假）：該時段一定請到並先占用名額，並依日期先後用掉該醫師最小的號碼（第 1 個預排用 1 號、第 2 個用 2 號…），醫師自己放的籤自動往後順延。醫師原本自己放在該時段的籤會轉成預排。'),
-    locked && el('p', { class: 'warn' }, '此月份已抽籤。要修改預排請先到「月份設定」改回「開放放籤」（會作廢抽籤結果）。'),
+      '幫醫師輸入已經確定的請假（例如預排休假、公假、出國開會）。管理員登記的請假不受人數上限限制、可以放在「不開放」時段，醫師不能自行取消；',
+      '草稿／開放／截止都可以登記。備註只有管理員和該醫師本人看得到。醫師原本自己登記的同一時段會轉成管理員登記。'),
     el('div', { class: 'row' }, docSel, from, '～', to, half, note,
       el('button', {
-        class: 'primary', disabled: locked, onclick: async () => {
+        class: 'primary', onclick: async () => {
           if (!docSel.value) return toast('請選擇醫師', 'err');
           if (to.value && to.value < from.value) return toast('迄日不可早於起日', 'err');
           const ids = slotsInRange(from.value, to.value, half.value).map(s => s.id);
           if (!ids.length) return toast('這段期間沒有上班時段（都是假日？）', 'err');
-          if (await setFixed(docSel.value, ids, true, note.value.trim())) { toast(`已預排 ${docName(docSel.value)} ${ids.length} 個時段`); rerenderView(); }
+          if (await adminSetLeaves(docSel.value, ids, true, note.value.trim())) {
+            const over = overSlots(ids);
+            toast(`已幫 ${docName(docSel.value)} 登記 ${ids.length} 個時段` + (over.length ? `；其中 ${over.length} 個時段人數超過上限` : ''), over.length ? 'err' : 'ok');
+            rerenderView();
+          }
         },
-      }, '新增預排')),
+      }, '登記')),
     el('details', {}, el('summary', {}, '一次貼上多筆'), bulk,
       el('button', {
-        disabled: locked, onclick: async () => {
+        onclick: async () => {
           const jobs = [], bad = [];
           for (const line of bulk.value.split(/\r?\n/).map(l => l.trim()).filter(Boolean)) {
             const [nm, dates, h = '全天', ...rest] = line.split(/[,，\t]/).map(x => x.trim());
-            const doc = S.doctors.find(d => d.name === nm);
+            const doc = S.doctors.find(d => d.name === nm && d.is_doctor);
             const [d1, d2] = (dates || '').split(/[~～到]/).map(x => parseDay(x, p));
             const hv = HALF_INPUT[h] || (h ? null : 'ALL');
             const ids = doc && d1 && hv ? slotsInRange(d1, d2, hv).map(s => s.id) : [];
             if (!doc) bad.push(`${line}（找不到醫師「${nm}」）`);
-            else if (!d1 || (dates.match(/[~～到]/) && !d2)) bad.push(`${line}（日期看不懂）`);
+            else if (!d1 || (/[~～到]/.test(dates) && !d2)) bad.push(`${line}（日期看不懂）`);
             else if (!hv) bad.push(`${line}（時段請填 全天／上午／下午）`);
             else if (!ids.length) bad.push(`${line}（沒有上班時段）`);
             else jobs.push({ doc, ids, note: rest.join(', ') });
           }
           if (bad.length) return toast('無法辨識：' + bad.join(' / '), 'err');
           let n = 0;
-          for (const j of jobs) { if (await setFixed(j.doc.id, j.ids, true, j.note)) n += j.ids.length; else break; }
-          if (n) { toast(`已預排 ${n} 個時段`); rerenderView(); }
+          const all = [];
+          for (const j of jobs) { if (await adminSetLeaves(j.doc.id, j.ids, true, j.note)) { n += j.ids.length; all.push(...j.ids); } else break; }
+          if (n) {
+            const over = overSlots([...new Set(all)]);
+            toast(`已登記 ${n} 個時段` + (over.length ? `；其中 ${over.length} 個時段人數超過上限` : ''), over.length ? 'err' : 'ok');
+            bulk.value = '';
+            rerenderView();
+          }
         },
-      }, '全部新增')));
+      }, '全部登記')));
 
-  // 目前的預排，依醫師分組
+  // 本月請假，依醫師分組
   const byDoc = new Map();
-  for (const b of S.allBids.filter(b => b.fixed)) {
-    if (!byDoc.has(b.doctor_id)) byDoc.set(b.doctor_id, []);
-    byDoc.get(b.doctor_id).push(b);
+  for (const l of S.leaves) {
+    if (!byDoc.has(l.doctor_id)) byDoc.set(l.doctor_id, []);
+    byDoc.get(l.doctor_id).push(l);
   }
   const list = el('section', { class: 'card' },
-    el('h3', {}, `目前預排（${byDoc.size} 位醫師、${[...byDoc.values()].reduce((a, x) => a + x.length, 0)} 個時段）`),
-    byDoc.size === 0 ? el('p', { class: 'muted' }, '還沒有預排請假。') :
+    el('h3', {}, `本月請假（${byDoc.size} 位醫師、${S.leaves.length} 個時段）`),
+    byDoc.size === 0 ? el('p', { class: 'muted' }, '還沒有人請假。') :
       el('table', { class: 'tbl' },
-        el('thead', {}, el('tr', {}, ['醫師', '預排時段（用掉的籤號）', ''].map(h => el('th', {}, h)))),
-        el('tbody', {}, [...byDoc.entries()].sort((a, b) => docName(a[0]).localeCompare(docName(b[0]), 'zh-Hant')).map(([docId, bs]) => {
-          bs.sort((a, b) => a.ticket_no - b.ticket_no);
+        el('thead', {}, el('tr', {}, ['醫師', '請假時段（🔒 = 管理員登記；點 ✎ 改備註、✕ 取消）', ''].map(h => el('th', {}, h)))),
+        el('tbody', {}, [...byDoc.entries()].sort((a, b) => docName(a[0]).localeCompare(docName(b[0]), 'zh-Hant')).map(([docId, ls]) => {
+          ls.sort((a, b) => bySlotDate(a.slot_id, b.slot_id));
           return el('tr', {},
-            el('td', { class: 'nowrap' }, docName(docId), el('div', { class: 'muted small' }, `自選籤從 #${bs.length + 1} 開始`)),
-            el('td', {}, bs.map(b => el('span', { class: 'name-tag st-fixed', title: b.note || '' },
-              `#${b.ticket_no} ${slotLabel(S.slotById.get(b.slot_id))}`, b.note && el('small', {}, b.note),
-              !locked && el('button', {
-                class: 'chip-x', title: '取消這個預排', onclick: async () => {
-                  if (await setFixed(docId, [b.slot_id], false)) { toast('已取消預排'); rerenderView(); }
+            el('td', { class: 'nowrap' }, docName(docId), el('div', { class: 'muted small' }, `${ls.length} 個時段`)),
+            el('td', {}, ls.map(l => el('span', { class: 'name-tag' + (l.by_admin ? ' st-admin' : ''), title: (l.by_admin ? '管理員登記' : '本人登記') + `・${fmtTime(l.created_at)}` },
+              l.by_admin && '🔒', slotLabel(S.slotById.get(l.slot_id)),
+              l.note && el('small', { class: 'note-txt' }, l.note),
+              el('button', { class: 'chip-x', title: '修改備註', onclick: () => editNoteByAdmin(l) }, '✎'),
+              el('button', {
+                class: 'chip-x', title: '取消這個時段的請假', onclick: async () => {
+                  if (!confirm(`取消 ${docName(docId)} ${slotLabel(S.slotById.get(l.slot_id))} 的請假？`)) return;
+                  if (await adminSetLeaves(docId, [l.slot_id], false)) { toast('已取消'); rerenderView(); }
                 },
               }, '✕')))),
-            el('td', {}, !locked && el('button', {
+            el('td', {}, el('button', {
               class: 'mini danger', onclick: async () => {
-                if (!confirm(`取消 ${docName(docId)} 這個月所有預排（${bs.length} 個時段）？`)) return;
-                if (await setFixed(docId, bs.map(b => b.slot_id), false)) { toast('已取消'); rerenderView(); }
+                if (!confirm(`取消 ${docName(docId)} 這個月所有請假（${ls.length} 個時段，含本人登記的）？`)) return;
+                if (await adminSetLeaves(docId, ls.map(l => l.slot_id), false)) { toast('已取消'); rerenderView(); }
               },
             }, '全部取消')));
         }))));
 
-  // 預排人數達到／超過上限的時段
-  const full = S.slots.map(s => ({ s, n: S.allBids.filter(b => b.slot_id === s.id && b.fixed).length }))
-    .filter(x => x.n > 0 && x.n >= x.s.capacity);
-  const warn = full.length > 0 && el('section', { class: 'card' },
-    el('h3', {}, '⚠ 名額已被預排占滿的時段'),
-    el('ul', { class: 'small' }, full.map(({ s, n }) => el('li', { class: n > s.capacity ? 'warn' : '' },
-      `${slotLabel(s)}：預排 ${n} 人／上限 ${s.capacity}`, n > s.capacity ? '（超過上限，預排仍全部獲准）' : '（其他人放籤只能候補）'))));
+  const over = overSlots(S.slots.map(s => s.id));
+  const warn = over.length > 0 && el('section', { class: 'card' },
+    el('h3', {}, '⚠ 人數超過上限的時段'),
+    el('ul', { class: 'small' }, over.map(s => el('li', { class: 'warn' }, `${slotLabel(s)}：${leavesAt(s.id).length} 人／上限 ${s.capacity}`))),
+    el('p', { class: 'muted small' }, '管理員代為登記不受上限限制；這些時段醫師已無法再自行登記。'));
 
   return el('div', {}, statusBanner(p), add, warn, list);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 管理員：放籤總覽
+// 管理員：請假總覽
 // ═══════════════════════════════════════════════════════════════════════════
 
-function viewAdminBids() {
+function exportDetail() {
   const p = period();
-  if (!p) return emptyState('請先在「月份設定」建立月份。');
-  const bySlot = new Map(), byDoc = new Map();
-  for (const b of S.allBids) {
-    (bySlot.get(b.slot_id) || bySlot.set(b.slot_id, []).get(b.slot_id)).push(b);
-    (byDoc.get(b.doctor_id) || byDoc.set(b.doctor_id, []).get(b.doctor_id)).push(b);
+  const rows = [['日期', '時段', '上限', '醫師', '登記方式', '備註', '登記時間']];
+  for (const s of S.slots) {
+    for (const l of leavesAt(s.id)) rows.push([s.work_date, HALF[s.half], s.capacity, docName(l.doctor_id), l.by_admin ? '管理員登記' : '本人登記', l.note ?? '', fmtTime(l.created_at)]);
   }
-  const docs = S.doctors.filter(d => d.is_doctor && (d.active || byDoc.has(d.id)));
-  const hasOwn = (id) => (byDoc.get(id) || []).some(b => !b.fixed);   // 預排不算自己放籤
-  const notYet = docs.filter(d => d.active && !hasOwn(d.id));
-
-  const docTable = el('section', { class: 'card' },
-    el('h3', {}, `各醫師放籤狀況（${docs.filter(d => hasOwn(d.id)).length} / ${docs.length} 人已自己放籤）`),
-    notYet.length > 0 && el('p', { class: 'warn small' }, '尚未放籤：', notYet.map(d => d.name).join('、')),
-    el('table', { class: 'tbl' },
-      el('thead', {}, el('tr', {}, ['醫師', '帳號', '籤數', '前 5 志願'].map(h => el('th', {}, h)))),
-      el('tbody', {}, docs.map(d => {
-        const bs = (byDoc.get(d.id) || []).sort((a, b) => a.ticket_no - b.ticket_no);
-        return el('tr', { class: bs.length ? '' : 'dim' },
-          el('td', {}, d.name), el('td', {}, d.auth_user_id ? '已註冊' : el('span', { class: 'muted' }, '未註冊')),
-          el('td', {}, bs.length),
-          el('td', { class: 'small' }, bs.slice(0, 5).map(b => `#${b.ticket_no}${b.fixed ? '🔒' : ''} ${slotLabel(S.slotById.get(b.slot_id))}`).join('、')));
-      }))));
-
-  const slotRows = S.slots.filter(s => (s.status === 'open' || s.status === 'closed') && bySlot.has(s.id));
-  const slotTable = el('section', { class: 'card' },
-    el('h3', {}, '各時段放籤（依籤號）'),
-    slotRows.length === 0 ? el('p', { class: 'muted' }, '還沒有人放籤。') :
-      el('table', { class: 'tbl' },
-        el('thead', {}, el('tr', {}, ['時段', '上限', '人數', '放籤者（籤號小→大）'].map(h => el('th', {}, h)))),
-        el('tbody', {}, slotRows.map(s => {
-          const bs = bySlot.get(s.id).sort((a, b) => (b.fixed - a.fixed) || a.ticket_no - b.ticket_no);
-          return el('tr', { class: bs.length > s.capacity ? 'over' : '' },
-            el('td', { class: 'nowrap' }, slotLabel(s), s.status === 'closed' && el('small', { class: 'muted' }, '（不開放）')),
-            el('td', {}, s.capacity), el('td', {}, bs.length),
-            el('td', {}, bs.map(b => el('span', { class: 'name-tag' + (b.fixed ? ' st-fixed' : '') },
-              b.fixed && '🔒', docName(b.doctor_id), el('small', {}, b.fixed ? '預排' : `#${b.ticket_no}`)))));
-        }))),
-    el('p', { class: 'muted small' }, '底色標示的時段：放籤人數超過上限，需要比籤號／抽籤。'));
-
-  return el('div', {}, statusBanner(p), docTable, slotTable);
+  downloadCsv(`請假明細_${p.year}-${String(p.month).padStart(2, '0')}.csv`, rows);
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// 管理員：抽籤
-// ═══════════════════════════════════════════════════════════════════════════
+function exportByDoctor() {
+  const p = period();
+  const rows = [['醫師', '請假時段數', '請假時段（備註）']];
+  for (const d of S.doctors.filter(d => d.is_doctor)) {
+    const ls = S.leaves.filter(l => l.doctor_id === d.id).sort((a, b) => bySlotDate(a.slot_id, b.slot_id));
+    if (!d.active && !ls.length) continue;
+    rows.push([d.name, ls.length, ls.map(l => slotLabel(S.slotById.get(l.slot_id)) + (l.note ? `（${l.note}）` : '')).join('、')]);
+  }
+  downloadCsv(`請假名單_${p.year}-${String(p.month).padStart(2, '0')}.csv`, rows);
+}
 
-function viewAdminDraw() {
+function viewAdminOverview() {
   const p = period();
   if (!p) return emptyState('請先在「月份設定」建立月份。');
-  const won = S.results.filter(r => r.won).length;
-  const lottery = S.results.filter(r => r.by_lottery).length;
-
-  const steps = el('ol', { class: 'steps' },
-    el('li', { class: p.status === 'open' ? 'now' : '' }, '在「月份設定」把狀態改為「已截止」，醫師就不能再改籤序。'),
-    el('li', { class: p.status === 'closed' ? 'now' : '' }, '按下方「執行抽籤」。每個時段依籤號排序，同號者由亂數種子決定先後，前 N 位獲准。'),
-    el('li', {}, '到「抽籤結果」檢查，可匯出 CSV。'),
-    el('li', { class: p.status === 'closed' && p.drawn_at ? 'now' : '' }, '在「月份設定」把狀態改為「已公布結果」，醫師就看得到。'));
-
-  const canDraw = p.status === 'closed';
-  const drawBtn = el('button', {
-    class: 'primary big', disabled: !canDraw,
-    onclick: async () => {
-      if (p.drawn_at && !confirm('已經抽過籤。重新抽籤會產生新的亂數種子，同號者的結果可能改變（舊結果的種子會保留在編輯紀錄）。確定重抽？')) return;
-      let summary;
-      const ok = await act(async () => {
-        summary = await q(sb.rpc('run_draw', { p_period: p.id }));
-        await loadAll();
-      });
-      if (ok) { toast(`抽籤完成：${summary.won} 人次獲准、${summary.lost} 人次未獲准`); renderApp(); }
-    },
-  }, p.drawn_at ? '重新抽籤' : '執行抽籤');
+  const nAdmin = S.leaves.filter(l => l.by_admin).length;
+  const rows = S.slots.filter(s => s.status !== 'holiday' && (S.ovFilter === 'all' || leavesAt(s.id).length));
+  const docs = S.doctors.filter(d => d.is_doctor && d.active);
+  const none = docs.filter(d => !S.leaves.some(l => l.doctor_id === d.id));
 
   return el('div', {}, statusBanner(p),
-    el('section', { class: 'card' }, el('h3', {}, '抽籤流程'), steps,
-      el('div', { class: 'row' }, drawBtn,
-        !canDraw && el('span', { class: 'muted' }, p.status === 'published' ? '已公布：要重抽請先把狀態改回「已截止」。' : '狀態須為「已截止」才能抽籤。'))),
-    p.drawn_at && el('section', { class: 'card' },
-      el('h3', {}, '本次抽籤'),
-      el('p', {}, `時間：${fmtTime(p.drawn_at)}　執行者：${docName(p.drawn_by)}`),
-      el('p', {}, `共 ${S.results.length} 張籤參加：${won} 獲准、${S.results.length - won} 未獲准；其中 ${lottery} 張與他人同號、由抽籤決定。`),
-      el('p', { class: 'small' }, '種子：', el('code', {}, p.draw_seed)),
-      el('div', { class: 'row' },
-        el('button', { onclick: () => { S.tab = 'results'; renderApp(); } }, '查看結果'),
-        el('button', { onclick: exportResults }, '匯出明細 CSV'),
-        el('button', { onclick: exportByDoctor }, '匯出每人名單 CSV'),
-        p.status === 'closed' && el('button', { class: 'primary', onclick: () => { if (confirm('公布後所有醫師都看得到結果，確定？')) updatePeriod({ status: 'published' }, '已公布結果'); } }, '公布結果'))));
+    el('section', { class: 'card' },
+      el('h3', {}, `各時段請假（共 ${S.leaves.length} 人次：本人登記 ${S.leaves.length - nAdmin}、管理員登記 ${nAdmin}）`,
+        el('span', { class: 'right' },
+          el('select', { onchange: (e) => { S.ovFilter = e.target.value; rerenderView(); } },
+            el('option', { value: 'active', selected: S.ovFilter === 'active' }, '只看有人請假的時段'),
+            el('option', { value: 'all', selected: S.ovFilter === 'all' }, '全部時段')),
+          el('button', { onclick: exportDetail }, '匯出明細 CSV'),
+          el('button', { onclick: exportByDoctor }, '匯出每人名單 CSV'))),
+      rows.length === 0 ? el('p', { class: 'muted' }, '還沒有人請假。') :
+        el('table', { class: 'tbl' },
+          el('thead', {}, el('tr', {}, ['時段', '已登記／上限', '請假的人（依登記先後；小字為備註）'].map(h => el('th', {}, h)))),
+          el('tbody', {}, rows.map(s => {
+            const ls = leavesAt(s.id);
+            return el('tr', { class: ls.length > s.capacity ? 'over' : ls.length === s.capacity && ls.length ? 'full' : '' },
+              el('td', { class: 'nowrap' }, slotLabel(s), s.status === 'closed' && el('small', { class: 'muted' }, '（不開放）')),
+              el('td', { class: 'nowrap' }, `${ls.length} / ${s.capacity}`),
+              el('td', {}, ls.map(l => leaveTag(l, { showNote: true }))));
+          }))),
+      el('p', { class: 'muted small' }, '底色：黃＝超過上限（管理員代為登記）；灰＝已額滿。名牌上停一下可看登記時間。')),
+    el('section', { class: 'card' },
+      el('h3', {}, `本月沒有請假的醫師（${none.length} / ${docs.length}）`),
+      el('p', { class: 'small' }, none.length ? none.map(d => d.name).join('、') : '每位醫師都有請假。')));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1202,7 +1058,7 @@ function viewAdminDoctors() {
         const self = d.id === S.me.id;
         return el('tr', { class: d.active ? '' : 'dim' },
           el('td', { class: 'nowrap' }, el('input', { value: d.name, class: 'inline', onchange: (e) => e.target.value.trim() ? updateDoctor(d.id, { name: e.target.value.trim() }) : (e.target.value = d.name) }),
-            !d.is_doctor && el('span', { class: 'badge admin', title: '純管理帳號，不參加放籤' }, '管理帳號')),
+            !d.is_doctor && el('span', { class: 'badge admin', title: '純管理帳號，不能登記請假' }, '管理帳號')),
           el('td', {}, el('input', {
             value: d.login_code, class: 'inline', style: 'width:5em', maxlength: '5', onchange: (e) => {
               const v = normDoctorCode(e.target.value);
@@ -1221,7 +1077,7 @@ function viewAdminDoctors() {
             el('button', { class: 'mini', title: '自己輸入一組新的預設密碼', onclick: () => resetPassword(d) }, d.auth_user_id ? '重設密碼' : '建立帳號')),
           el('td', {}, !self && el('button', {
             class: 'mini danger', onclick: async () => {
-              if (!confirm(`確定刪除 ${d.name}？登入帳號、所有月份的放籤與抽籤結果都會刪除。\n（只是暫時不參加，請改用「啟用」取消勾選）`)) return;
+              if (!confirm(`確定刪除 ${d.name}？登入帳號與所有月份的請假紀錄都會刪除。\n（只是暫時不參加，請改用「啟用」取消勾選）`)) return;
               const ok = await act(async () => { await q(sb.from('doctors').delete().eq('id', d.id)); await loadAll(); });
               if (ok) { toast('已刪除'); renderApp(); }
             },
@@ -1233,6 +1089,7 @@ function viewAdminDoctors() {
   return el('div', {}, add, table);
 }
 
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 管理員：編輯紀錄
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1243,15 +1100,19 @@ const FIELD_LABEL = {
   draw_seed: '抽籤種子', drawn_at: '抽籤時間', drawn_by: '抽籤者',
 };
 const ACTION_LABEL = {
-  INSERT: '新增', UPDATE: '修改', DELETE: '刪除', SET_BIDS: '放籤', CREATE_PERIOD: '建立月份',
-  SET_ALL_CAPACITY: '批次上限', DRAW: '抽籤', FIXED_LEAVE: '預排請假',
-  RESET_PASSWORD: '重設密碼', CHANGE_PASSWORD: '修改密碼', RESTORE_PASSWORD: '還原預設密碼',
+  INSERT: '新增', UPDATE: '修改', DELETE: '刪除', CREATE_PERIOD: '建立月份', SET_ALL_CAPACITY: '批次上限',
+  REGISTER_LEAVE: '登記請假', CANCEL_LEAVE: '取消請假', ADMIN_LEAVE: '代為登記', LEAVE_NOTE: '修改備註',
+  RESET_PASSWORD: '重設密碼', CHANGE_PASSWORD: '修改密碼', RESTORE_PASSWORD: '還原預設密碼', MIGRATE: '系統轉換',
+  // 舊版抽籤的紀錄
+  SET_BIDS: '放籤（舊）', DRAW: '抽籤（舊）', FIXED_LEAVE: '預排請假（舊）',
 };
+const OLD_PERIOD_STATUS = { ...PERIOD_STATUS, published: '已公布結果（舊）' };
 const fmtTickets = (arr) => (arr || []).map(b => `#${b.ticket}${b.fixed ? '🔒' : ''} ${fmtDate(b.date)}${HALF[b.half]}`).join('、') || '（無）';
+const fmtSlots = (arr) => (arr || []).map(s => `${fmtDate(s.date)}${HALF[s.half]}`).join('、');
 
 function fmtVal(table, key, v) {
   if (v == null || v === '') return '（空）';
-  if (key === 'status') return (table === 'slots' ? SLOT_STATUS : PERIOD_STATUS)[v] || v;
+  if (key === 'status') return (table === 'slots' ? SLOT_STATUS : OLD_PERIOD_STATUS)[v] || v;
   if (typeof v === 'boolean') return v ? '是' : '否';
   if (key === 'auth_user_id') return '已連結';
   if (key === 'drawn_by') return docName(v);
@@ -1261,21 +1122,25 @@ function fmtVal(table, key, v) {
 
 function describeAudit(a) {
   const n = a.new_data, o = a.old_data, row = n || o || {};
+  const noteSpan = (t) => t && el('span', { class: 'muted' }, `（備註：${t}）`);
   switch (a.action) {
+    case 'REGISTER_LEAVE': return el('span', {}, `${n.doctor}：${fmtSlots(n.slots)}`, noteSpan(n.note));
+    case 'CANCEL_LEAVE': return `${n.doctor}：${fmtSlots(n.slots)}`;
+    case 'ADMIN_LEAVE': return el('span', {}, n.on ? `幫 ${n.doctor} 登記：` : `取消 ${n.doctor} 的請假：`, fmtSlots(n.slots), noteSpan(n.note));
+    case 'LEAVE_NOTE': return `${n.doctor} ${fmtSlots(n.slots)}：${o?.note || '（空）'} → ${n.note || '（空）'}`;
+    case 'MIGRATE': return `由抽籤版轉換為線上登記（轉入 ${n?.leaves ?? 0} 筆請假）`;
     case 'SET_BIDS':
       return el('span', {}, `籤序 ${o?.length ?? 0} → ${n?.length ?? 0} 張`,
         el('details', {}, el('summary', {}, '明細'), el('div', { class: 'small' }, '原：', fmtTickets(o)), el('div', { class: 'small' }, '新：', fmtTickets(n))));
     case 'FIXED_LEAVE':
-      return el('span', {}, `${n.on ? '新增' : '取消'} ${n.doctor} 的預排：`,
-        (n.slots || []).map(s => `${fmtDate(s.date)}${HALF[s.half]}`).join('、'), n.note && `（${n.note}）`,
-        el('details', {}, el('summary', {}, '籤號變化'), el('div', { class: 'small' }, '原：', fmtTickets(o)), el('div', { class: 'small' }, '新：', fmtTickets(n.tickets))));
+      return el('span', {}, `${n.on ? '新增' : '取消'} ${n.doctor} 的預排：`, fmtSlots(n.slots), n.note && `（${n.note}）`);
+    case 'DRAW': return el('span', {}, `${row.bids} 張籤：${row.won} 獲准、${row.lost} 未獲准`,
+      el('div', { class: 'small muted' }, '種子 ', el('code', {}, row.seed)));
     case 'RESET_PASSWORD': return `重設 ${row.doctor ?? ''} 的密碼（下次登入需自行修改）`;
     case 'RESTORE_PASSWORD': return `還原 ${row.doctor ?? ''} 的預設密碼（下次登入需自行修改）`;
     case 'CHANGE_PASSWORD': return '修改自己的密碼';
     case 'CREATE_PERIOD': return `${row.year} 年 ${row.month} 月，${row.slots} 個時段，每時段上限 ${row.default_capacity}`;
     case 'SET_ALL_CAPACITY': return `所有時段上限設為 ${row.capacity}`;
-    case 'DRAW': return el('span', {}, `${row.bids} 張籤：${row.won} 獲准（含預排 ${row.fixed ?? 0}）、${row.lost} 未獲准，${row.decided_by_lottery} 張由同號抽籤決定`,
-      el('div', { class: 'small muted' }, '種子 ', el('code', {}, row.seed)));
   }
   let target = '';
   if (a.table_name === 'slots') target = `時段 ${fmtDate(row.work_date)}${HALF[row.half]}`;
@@ -1314,7 +1179,7 @@ function viewAdminAudit() {
 
   return el('section', { class: 'card' },
     el('h3', {}, '編輯紀錄', el('span', { class: 'right' }, scope)),
-    el('p', { class: 'muted small' }, '所有設定修改、放籤、抽籤都會自動記錄，無法刪改。顯示最近 500 筆。'),
+    el('p', { class: 'muted small' }, '所有設定修改、請假登記／取消、代為登記都會自動記錄，無法刪改。顯示最近 500 筆。'),
     wrap);
 }
 

@@ -1,15 +1,15 @@
 -- =============================================================================
--- 主治醫師排休抽籤系統 — Supabase 資料庫設定
+-- 主治醫師排休登記系統 — Supabase 資料庫設定
 --
 -- 使用方式：Supabase 後台 → SQL Editor → 貼上整份 → Run（只需執行一次）。
 -- 重跑會先刪掉舊的資料表（資料會清空），正式上線後請勿重跑。
+-- （已上線的舊版「抽籤」資料庫請改執行 patch_03_改線上登記.sql）
 --
 -- 規則摘要：
---   * 每個月份（period）自動產生每個平日的上午(AM)/下午(PM)時段（slot）。
---   * 每位主治醫師的籤數 = 該月非假日時段數（= 平日上班天數 × 2），編號 1..N。
---   * 醫師把籤放到想休的時段：籤序清單中第 k 個時段就是「第 k 號籤」。
---   * 抽籤時每個時段各自比較：號碼小者優先；同號者用亂數種子決定先後；
---     取前 capacity 位為「獲准」。
+--   * 每個月份（period）自動產生每個平日的上午(AM)/下午(PM)時段（slot），每個時段有人數上限。
+--   * 醫師線上登記請假：先登記先得，額滿就不能再登記；開放期間可自行取消。
+--   * 登記時可選填備註（請假原因）：只有管理員和本人看得到。
+--   * 管理員可代為登記既有的請假（預排休假、公假等，含備註）：不受上限限制、醫師不能自行取消。
 --   * 所有寫入只能透過 RLS 允許的管理員操作或下方 RPC 函式，並寫進 audit_log。
 --
 -- 帳號：用「4 碼燈號」登入（不用 Email、不寄信）。帳號只能由管理員建立，
@@ -24,8 +24,9 @@ create extension if not exists pgcrypto with schema extensions;
 drop trigger if exists on_auth_user_created_link_doctor on auth.users;
 drop trigger if exists auth_users_guard on auth.users;
 drop table if exists public.audit_log cascade;
-drop table if exists public.results cascade;
-drop table if exists public.bids cascade;
+drop table if exists public.leaves cascade;
+drop table if exists public.results cascade;   -- 舊版抽籤
+drop table if exists public.bids cascade;      -- 舊版抽籤
 drop table if exists public.slots cascade;
 drop table if exists public.periods cascade;
 drop table if exists public.account_defaults cascade;
@@ -39,14 +40,13 @@ create table public.doctors (
   login_code            text not null unique check (login_code ~ '^[a-z0-9]{4,20}$'),  -- 4 碼燈號（管理帳號可較長，例如 vghuser；存小寫）
   name                  text not null check (length(trim(name)) > 0),
   is_admin              boolean not null default false,
-  is_doctor             boolean not null default true,    -- false = 純管理帳號（不參加放籤、不列入醫師名單）
+  is_doctor             boolean not null default true,    -- false = 純管理帳號（不能登記請假、不列入醫師名單）
   active                boolean not null default true,
   must_change_password  boolean not null default true,   -- 用預設密碼 → 登入後必須先改
   auth_user_id          uuid unique references auth.users(id) on delete set null,
   created_at            timestamptz not null default now()
 );
 
--- 月份
 -- 預設密碼的 bcrypt 雜湊（「還原預設密碼」用）。不存原文；不開放給任何網頁角色讀取，只有內部函式使用
 create table public.account_defaults (
   doctor_id     uuid primary key references public.doctors(id) on delete cascade,
@@ -54,18 +54,16 @@ create table public.account_defaults (
   updated_at    timestamptz not null default now()
 );
 
+-- 月份
 create table public.periods (
   id                uuid primary key default gen_random_uuid(),
   year              int  not null check (year between 2000 and 2100),
   month             int  not null check (month between 1 and 12),
   default_capacity  int  not null default 2 check (default_capacity >= 0),
-  -- draft=草稿(醫師看不到) open=開放放籤 closed=已截止 published=已公布結果
+  -- draft=草稿(醫師看不到) open=開放登記 closed=已截止(醫師不能再登記或取消)
   status            text not null default 'draft'
-                    check (status in ('draft', 'open', 'closed', 'published')),
+                    constraint periods_status_check check (status in ('draft', 'open', 'closed')),
   note              text not null default '',         -- 給醫師看的公告（例如截止時間）
-  draw_seed         text,
-  drawn_at          timestamptz,
-  drawn_by          uuid references public.doctors(id) on delete set null,
   created_at        timestamptz not null default now(),
   unique (year, month)
 );
@@ -77,42 +75,27 @@ create table public.slots (
   work_date  date not null,
   half       text not null check (half in ('AM', 'PM')),
   capacity   int  not null check (capacity >= 0),
-  -- open=可放籤 closed=上班日但不開放請假 holiday=假日(不計入籤數)
+  -- open=開放登記 closed=上班日但不開放醫師自行登記 holiday=假日
   status     text not null default 'open' check (status in ('open', 'closed', 'holiday')),
   unique (period_id, work_date, half)
 );
 create index slots_period_idx on public.slots(period_id);
 
--- 放籤：一位醫師在一個時段最多一張籤；同一月份每個號碼只能用一次
--- fixed = 管理員預排的已知請假：一定獲准、占用名額，並用掉該醫師最小的號碼（依日期先後）
-create table public.bids (
+-- 請假登記：一位醫師在一個時段最多一筆
+-- by_admin = 管理員代為登記的既有請假（預排休假、公假等）：不受上限限制、醫師不能自行取消
+-- note = 請假原因（選填）：只有管理員和本人看得到（其他人透過 period_leaves() 讀，備註會被遮掉）
+create table public.leaves (
   period_id   uuid not null references public.periods(id) on delete cascade,
-  doctor_id   uuid not null references public.doctors(id) on delete cascade,
   slot_id     uuid not null references public.slots(id) on delete cascade,
-  ticket_no   int  not null check (ticket_no >= 1),
-  fixed       boolean not null default false,
-  note        text not null default '',
+  doctor_id   uuid not null references public.doctors(id) on delete cascade,
+  by_admin    boolean not null default false,
+  note        text not null default '' check (length(note) <= 200),
   created_at  timestamptz not null default now(),
-  primary key (doctor_id, slot_id),
-  unique (period_id, doctor_id, ticket_no)
+  created_by  uuid references public.doctors(id) on delete set null,
+  primary key (doctor_id, slot_id)
 );
-create index bids_period_idx on public.bids(period_id);
-create index bids_slot_idx on public.bids(slot_id);
-
--- 抽籤結果
-create table public.results (
-  period_id    uuid not null references public.periods(id) on delete cascade,
-  slot_id      uuid not null references public.slots(id) on delete cascade,
-  doctor_id    uuid not null references public.doctors(id) on delete cascade,
-  ticket_no    int  not null,
-  tie_break    text not null,     -- md5(seed:slot_id:doctor_id)，同號時小者優先，可事後驗算
-  rank         int  not null,     -- 該時段內的順位（1 起算）
-  won          boolean not null,  -- 預排 或 順位 <= 上限 → 獲准
-  by_lottery   boolean not null,  -- 是否由同號抽籤決定獲准與否
-  fixed        boolean not null default false,  -- 管理員預排
-  primary key (slot_id, doctor_id)
-);
-create index results_period_idx on public.results(period_id);
+create index leaves_period_idx on public.leaves(period_id);
+create index leaves_slot_idx on public.leaves(slot_id);
 
 -- 編輯紀錄
 create table public.audit_log (
@@ -120,7 +103,7 @@ create table public.audit_log (
   at             timestamptz not null default now(),
   actor_auth_id  uuid,
   actor_name     text,
-  action         text not null,   -- INSERT / UPDATE / DELETE / SET_BIDS / CREATE_PERIOD / SET_ALL_CAPACITY / DRAW
+  action         text not null,   -- INSERT / UPDATE / DELETE / REGISTER_LEAVE / CANCEL_LEAVE / ADMIN_LEAVE / LEAVE_NOTE / CREATE_PERIOD …
   table_name     text,
   record_id      text,
   period_id      uuid,
@@ -145,12 +128,6 @@ language sql stable security definer set search_path = public as $$
     false)
 $$;
 
--- 每人籤數 = 非假日時段數（= 平日上班天數 × 2）
-create or replace function public.period_ticket_count(p_period uuid) returns int
-language sql stable security definer set search_path = public as $$
-  select count(*)::int from public.slots where period_id = p_period and status <> 'holiday'
-$$;
-
 create or replace function public.actor_name() returns text
 language sql stable security definer set search_path = public as $$
   select name from public.doctors where auth_user_id = auth.uid()
@@ -164,7 +141,7 @@ language sql security definer set search_path = public as $$
   values (auth.uid(), public.actor_name(), p_action, p_table, p_record, p_period, p_old, p_new)
 $$;
 
--- ── 自動稽核（doctors / periods / slots 的每一筆增修刪）────────────────────────
+-- ── 自動稽核（doctors / periods / slots 的每一筆增修刪；請假由 RPC 自己記錄）────────────────────────
 create or replace function public.audit_row() returns trigger
 language plpgsql security definer set search_path = public as $$
 declare
@@ -200,20 +177,6 @@ language plpgsql security definer set search_path = public as $$
 begin
   if new.year <> old.year or new.month <> old.month then
     raise exception '月份建立後不能修改年月，請刪除後重建';
-  end if;
-  if (new.draw_seed, new.drawn_at, new.drawn_by) is distinct from (old.draw_seed, old.drawn_at, old.drawn_by)
-     and current_setting('app.in_draw', true) is distinct from 'on' then
-    raise exception '抽籤欄位只能由抽籤功能寫入';
-  end if;
-  if new.status = 'published' and old.status <> 'published' and new.drawn_at is null then
-    raise exception '尚未抽籤，不能公布結果';
-  end if;
-  -- 重新開放放籤（或退回草稿）：舊的抽籤結果作廢；種子仍保留在編輯紀錄的 DRAW 中
-  if new.status in ('draft', 'open') and old.status in ('closed', 'published') and old.drawn_at is not null then
-    delete from public.results where period_id = new.id;
-    new.draw_seed := null;
-    new.drawn_at  := null;
-    new.drawn_by  := null;
   end if;
   return new;
 end $$;
@@ -389,7 +352,7 @@ begin
   return v_id;
 end $$;
 
--- 只能在 SQL Editor 執行：建立純管理帳號（不是醫師、不參加放籤）。已存在就只確保是管理員，不動密碼
+-- 只能在 SQL Editor 執行：建立純管理帳號（不是醫師、不能登記請假）。已存在就只確保是管理員，不動密碼
 create or replace function public.seed_admin(p_login text, p_password text, p_name text default '管理員')
 returns uuid
 language plpgsql security definer set search_path = public as $$
@@ -516,241 +479,252 @@ begin
     jsonb_build_object('capacity', p_capacity));
 end $$;
 
--- ── 內部：某醫師某月份的籤（編輯紀錄用快照）──────────────────────────────────────
-create or replace function public.bids_snapshot(p_period uuid, p_doctor uuid) returns jsonb
+-- ── 內部：時段的顯示名稱、時段清單（編輯紀錄用）──────────────────────────────────
+create or replace function public.slot_label(p_date date, p_half text) returns text
+language sql immutable as $$
+  select extract(month from p_date)::int || '/' || extract(day from p_date)::int
+         || case p_half when 'AM' then '上午' else '下午' end
+$$;
+
+create or replace function public.slots_json(p_slots uuid[]) returns jsonb
 language sql stable security definer set search_path = public as $$
-  select coalesce(jsonb_agg(jsonb_build_object('ticket', b.ticket_no, 'date', s.work_date, 'half', s.half, 'fixed', b.fixed)
-                            order by b.ticket_no), '[]'::jsonb)
-    from public.bids b join public.slots s on s.id = b.slot_id
-   where b.period_id = p_period and b.doctor_id = p_doctor
+  select coalesce(jsonb_agg(jsonb_build_object('date', s.work_date, 'half', s.half) order by s.work_date, s.half), '[]'::jsonb)
+    from public.slots s where s.id = any(p_slots)
 $$;
 
--- ── 內部：重新編號。預排請假依日期先後用 1..k 號，其餘維持原本順序接在後面 ──────────
-create or replace function public.renumber_bids(p_period uuid, p_doctor uuid) returns void
-language sql security definer set search_path = public as $$
-  update public.bids set ticket_no = ticket_no + 100000
-   where period_id = p_period and doctor_id = p_doctor;
-  update public.bids b set ticket_no = o.rn
-    from (select b2.slot_id,
-                 row_number() over (
-                   order by b2.fixed desc,
-                            case when b2.fixed then s.work_date end,
-                            case when b2.fixed then s.half end,
-                            b2.ticket_no)::int as rn
-            from public.bids b2 join public.slots s on s.id = b2.slot_id
-           where b2.period_id = p_period and b2.doctor_id = p_doctor) o
-   where b.period_id = p_period and b.doctor_id = p_doctor and b.slot_id = o.slot_id;
-$$;
-
--- ── RPC：管理員設定／取消預排請假（已知請假的醫師；可一次多個時段）────────────────
-create or replace function public.set_fixed_leaves(
-  p_period uuid, p_doctor uuid, p_slots uuid[], p_on boolean, p_note text default ''
-) returns void
+-- ── 時段防護：已有人登記請假的時段不能直接改成假日 ──────────────────────────────
+create or replace function public.slots_guard() returns trigger
 language plpgsql security definer set search_path = public as $$
-declare
-  v_status text;
-  v_drawn  timestamptz;
-  v_name   text;
-  v_old    jsonb;
-  v_new    jsonb;
 begin
-  if not public.is_admin() then
-    raise exception '只有管理員可以設定預排請假';
+  if new.status = 'holiday' and old.status <> 'holiday'
+     and exists (select 1 from public.leaves where slot_id = new.id) then
+    raise exception '% 已有人登記請假，請先取消這些請假再設為假日', public.slot_label(new.work_date, new.half);
   end if;
-  select status, drawn_at into v_status, v_drawn from public.periods where id = p_period for update;
-  if v_status is null then
-    raise exception '找不到此月份';
-  end if;
-  if v_drawn is not null then
-    raise exception '此月份已抽籤：請先把狀態改回「開放放籤」（會作廢抽籤結果）再修改預排請假';
-  end if;
-  select name into v_name from public.doctors where id = p_doctor and is_doctor;
-  if v_name is null then
-    raise exception '找不到這位醫師';
-  end if;
-  if coalesce(array_length(p_slots, 1), 0) = 0 then
-    raise exception '沒有選到任何時段';
-  end if;
-  if exists (
-    select 1 from unnest(p_slots) as x
-     where not exists (select 1 from public.slots s
-                        where s.id = x and s.period_id = p_period and s.status <> 'holiday')
-  ) then
-    raise exception '時段不存在或是假日';
-  end if;
-
-  v_old := public.bids_snapshot(p_period, p_doctor);
-  if p_on then
-    -- 醫師原本自己放的籤 → 轉成預排
-    update public.bids set fixed = true, note = coalesce(p_note, '')
-     where period_id = p_period and doctor_id = p_doctor and slot_id = any(p_slots);
-    insert into public.bids(period_id, doctor_id, slot_id, ticket_no, fixed, note)
-    select p_period, p_doctor, t.x, 200000 + row_number() over ()::int, true, coalesce(p_note, '')
-      from (select distinct x from unnest(p_slots) as x) t
-     where not exists (select 1 from public.bids b where b.doctor_id = p_doctor and b.slot_id = t.x);
-  else
-    delete from public.bids
-     where period_id = p_period and doctor_id = p_doctor and fixed and slot_id = any(p_slots);
-  end if;
-  perform public.renumber_bids(p_period, p_doctor);
-  v_new := public.bids_snapshot(p_period, p_doctor);
-
-  perform public.write_audit('FIXED_LEAVE', 'bids', p_doctor::text, p_period, v_old,
-    jsonb_build_object(
-      'doctor', v_name, 'on', p_on, 'note', coalesce(p_note, ''),
-      'slots', (select jsonb_agg(jsonb_build_object('date', s.work_date, 'half', s.half) order by s.work_date, s.half)
-                  from public.slots s where s.id = any(p_slots)),
-      'tickets', v_new));
+  return new;
 end $$;
 
--- ── RPC：醫師儲存自己的籤序（整份清單取代）─────────────────────────────────────
--- 預排請假占用 1..k 號；清單中第 i 個時段 = 第 k+i 號籤
-create or replace function public.set_my_bids(p_period uuid, p_slots uuid[])
+drop trigger if exists slots_guard on public.slots;
+create trigger slots_guard before update on public.slots
+  for each row execute function public.slots_guard();
+
+-- ── 讀取：某月份所有人的請假 ─────────────────────────────────────────────────────
+-- 大家都看得到「誰在哪個時段請假」（用來看剩餘名額）；
+-- 備註（請假原因）只有管理員和本人看得到，其他人拿到的是 null。
+create or replace function public.period_leaves(p_period uuid)
+returns table (slot_id uuid, doctor_id uuid, by_admin boolean, note text, created_at timestamptz)
+language sql stable security definer set search_path = public as $$
+  select l.slot_id, l.doctor_id, l.by_admin,
+         case when public.is_admin() or l.doctor_id = public.my_doctor_id() then l.note end,
+         l.created_at
+    from public.leaves l
+    join public.periods p on p.id = l.period_id
+   where l.period_id = p_period
+     and public.my_doctor_id() is not null            -- 停用／未連結的帳號看不到
+     and (p.status <> 'draft' or public.is_admin())   -- 草稿只有管理員看得到
+   order by l.created_at, l.doctor_id
+$$;
+
+-- ── RPC：醫師登記請假（先登記先得；每個時段額滿就不能再登記）──────────────────────
+create or replace function public.register_my_leaves(p_period uuid, p_slots uuid[], p_note text default '')
 returns void
 language plpgsql security definer set search_path = public as $$
 declare
-  v_doc     uuid := public.my_doctor_id();
-  v_status  text;
-  v_n       int  := coalesce(array_length(p_slots, 1), 0);
-  v_fixed   int;
-  v_tickets int;
-  v_old     jsonb;
-  v_new     jsonb;
+  v_doc    uuid := public.my_doctor_id();
+  v_status text;
+  v_note   text := trim(coalesce(p_note, ''));
+  v_slots  uuid[];
+  v_bad    text;
 begin
   if v_doc is null then
     raise exception '您的帳號尚未連結到主治醫師名單（或已停用）';
   end if;
   if not (select is_doctor from public.doctors where id = v_doc) then
-    raise exception '管理帳號不參加放籤';
+    raise exception '管理帳號不能登記請假';
   end if;
-
   -- 鎖住月份，避免與管理員「截止」同時發生
   select status into v_status from public.periods where id = p_period for share;
   if v_status is null then
     raise exception '找不到此月份';
   end if;
   if v_status <> 'open' then
-    raise exception '此月份目前不開放放籤';
+    raise exception '此月份目前不開放登記';
+  end if;
+  select array_agg(distinct x) into v_slots from unnest(p_slots) as x;
+  if v_slots is null then
+    raise exception '沒有選到任何時段';
+  end if;
+  if length(v_note) > 200 then
+    raise exception '備註最多 200 字';
   end if;
 
-  if (select count(distinct x) from unnest(p_slots) as x) <> v_n then
-    raise exception '同一個時段不能放兩張籤';
-  end if;
-
-  if exists (select 1 from public.bids b
-              where b.period_id = p_period and b.doctor_id = v_doc and b.fixed and b.slot_id = any(p_slots)) then
-    raise exception '清單中有管理員預排的請假時段（已自動占用），請重新整理頁面後再試';
-  end if;
-
-  select count(*) into v_fixed from public.bids
-   where period_id = p_period and doctor_id = v_doc and fixed;
-  v_tickets := public.period_ticket_count(p_period);
-  if v_fixed + v_n > v_tickets then
-    raise exception '籤數超過上限（每人 % 張，其中 % 張已用於預排請假）', v_tickets, v_fixed;
-  end if;
+  -- 鎖住這些時段：多人同時登記同一個時段會排隊處理，名額不會超過上限
+  perform 1 from public.slots where id = any(v_slots) order by id for update;
 
   if exists (
-    select 1 from unnest(p_slots) as x
+    select 1 from unnest(v_slots) as x
      where not exists (select 1 from public.slots s
                         where s.id = x and s.period_id = p_period and s.status = 'open')
   ) then
-    raise exception '清單中有不開放放籤的時段，請重新整理頁面後再試';
+    raise exception '有時段不開放登記，請重新整理頁面後再試';
   end if;
 
-  v_old := public.bids_snapshot(p_period, v_doc);
-
-  delete from public.bids where period_id = p_period and doctor_id = v_doc and not fixed;
-  perform public.renumber_bids(p_period, v_doc);   -- 確保預排是 1..k
-  insert into public.bids(period_id, doctor_id, slot_id, ticket_no)
-  select p_period, v_doc, t.slot_id, v_fixed + t.ord::int
-    from unnest(p_slots) with ordinality as t(slot_id, ord);
-
-  v_new := public.bids_snapshot(p_period, v_doc);
-
-  if v_old is distinct from v_new then
-    perform public.write_audit('SET_BIDS', 'bids', v_doc::text, p_period, v_old, v_new);
+  select string_agg(public.slot_label(s.work_date, s.half), '、' order by s.work_date, s.half) into v_bad
+    from public.slots s
+   where s.id = any(v_slots)
+     and exists (select 1 from public.leaves l where l.slot_id = s.id and l.doctor_id = v_doc);
+  if v_bad is not null then
+    raise exception '你已經登記過：%', v_bad;
   end if;
+
+  select string_agg(public.slot_label(s.work_date, s.half), '、' order by s.work_date, s.half) into v_bad
+    from public.slots s
+   where s.id = any(v_slots)
+     and (select count(*) from public.leaves l where l.slot_id = s.id) >= s.capacity;
+  if v_bad is not null then
+    raise exception '已額滿：%（請重新整理頁面看最新名額）', v_bad;
+  end if;
+
+  insert into public.leaves(period_id, slot_id, doctor_id, by_admin, note, created_by)
+  select p_period, x, v_doc, false, v_note, v_doc from unnest(v_slots) as x;
+
+  perform public.write_audit('REGISTER_LEAVE', 'leaves', v_doc::text, p_period, null,
+    jsonb_build_object('doctor', (select name from public.doctors where id = v_doc),
+                       'note', v_note, 'slots', public.slots_json(v_slots)));
 end $$;
 
--- ── RPC：管理員抽籤（需先「截止」；可重抽，每次產生新種子並記錄）────────────────
-create or replace function public.run_draw(p_period uuid)
-returns jsonb
+-- ── RPC：醫師取消自己的請假（限開放登記期間；管理員代為登記的不能自行取消）──────────
+create or replace function public.cancel_my_leaves(p_period uuid, p_slots uuid[])
+returns void
 language plpgsql security definer set search_path = public as $$
 declare
+  v_doc     uuid := public.my_doctor_id();
   v_status  text;
-  v_seed    text := replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '');
-  v_summary jsonb;
+  v_deleted uuid[];
 begin
-  if not public.is_admin() then
-    raise exception '只有管理員可以抽籤';
+  if v_doc is null then
+    raise exception '您的帳號尚未連結到主治醫師名單（或已停用）';
   end if;
-  select status into v_status from public.periods where id = p_period for update;
+  select status into v_status from public.periods where id = p_period for share;
   if v_status is null then
     raise exception '找不到此月份';
   end if;
-  if v_status <> 'closed' then
-    raise exception '請先把月份狀態設為「已截止」再抽籤（已公布者請先改回已截止）';
+  if v_status <> 'open' then
+    raise exception '此月份已截止，不能自行取消（請洽管理員）';
+  end if;
+  if exists (select 1 from public.leaves
+              where period_id = p_period and doctor_id = v_doc and by_admin and slot_id = any(p_slots)) then
+    raise exception '管理員代為登記的請假不能自行取消（請洽管理員）';
+  end if;
+  with d as (
+    delete from public.leaves
+     where period_id = p_period and doctor_id = v_doc and slot_id = any(p_slots)
+    returning slot_id
+  ) select array_agg(slot_id) into v_deleted from d;
+  if v_deleted is null then
+    raise exception '找不到你的這筆登記（可能已經取消）';
+  end if;
+  perform public.write_audit('CANCEL_LEAVE', 'leaves', v_doc::text, p_period, null,
+    jsonb_build_object('doctor', (select name from public.doctors where id = v_doc),
+                       'slots', public.slots_json(v_deleted)));
+end $$;
+
+-- ── RPC：修改請假備註（本人：自己登記的、限開放期間；管理員：任何一筆）──────────────
+create or replace function public.set_leave_note(p_doctor uuid, p_slot uuid, p_note text)
+returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_me   uuid := public.my_doctor_id();
+  v_l    public.leaves%rowtype;
+  v_note text := trim(coalesce(p_note, ''));
+begin
+  if v_me is null then
+    raise exception '您的帳號尚未連結到主治醫師名單（或已停用）';
+  end if;
+  select * into v_l from public.leaves where doctor_id = p_doctor and slot_id = p_slot for update;
+  if not found then
+    raise exception '找不到這筆請假';
+  end if;
+  if not public.is_admin() then
+    if p_doctor <> v_me then
+      raise exception '只能修改自己的備註';
+    end if;
+    if v_l.by_admin then
+      raise exception '管理員代為登記的請假，備註請洽管理員修改';
+    end if;
+    if (select status from public.periods where id = v_l.period_id) <> 'open' then
+      raise exception '此月份已截止，不能修改';
+    end if;
+  end if;
+  if length(v_note) > 200 then
+    raise exception '備註最多 200 字';
+  end if;
+  if v_note = v_l.note then
+    return;
+  end if;
+  update public.leaves set note = v_note where doctor_id = p_doctor and slot_id = p_slot;
+  perform public.write_audit('LEAVE_NOTE', 'leaves', p_doctor::text, v_l.period_id,
+    jsonb_build_object('note', v_l.note),
+    jsonb_build_object('doctor', (select name from public.doctors where id = p_doctor),
+                       'note', v_note, 'slots', public.slots_json(array[p_slot])));
+end $$;
+
+-- ── RPC：管理員代為登記／取消請假（既有請假：預排休假、公假等）───────────────────────
+-- 代為登記：不受人數上限限制、可放在「不開放」時段、任何月份狀態都可以；醫師不能自行取消。
+-- 醫師原本自己登記的同一時段會轉成管理員登記（備註空白時保留原備註）。
+-- 取消：該醫師在這些時段的請假全部刪除（不論是誰登記的）。
+create or replace function public.admin_set_leaves(
+  p_period uuid, p_doctor uuid, p_slots uuid[], p_on boolean, p_note text default ''
+) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_name  text;
+  v_note  text := trim(coalesce(p_note, ''));
+  v_slots uuid[];
+begin
+  if not public.is_admin() then
+    raise exception '只有管理員可以代為登記請假';
+  end if;
+  if not exists (select 1 from public.periods where id = p_period) then
+    raise exception '找不到此月份';
+  end if;
+  select name into v_name from public.doctors where id = p_doctor and is_doctor;
+  if v_name is null then
+    raise exception '找不到這位醫師';
+  end if;
+  select array_agg(distinct x) into v_slots from unnest(p_slots) as x;
+  if v_slots is null then
+    raise exception '沒有選到任何時段';
+  end if;
+  if length(v_note) > 200 then
+    raise exception '備註最多 200 字';
   end if;
 
-  delete from public.results where period_id = p_period;
+  if p_on then
+    if exists (
+      select 1 from unnest(v_slots) as x
+       where not exists (select 1 from public.slots s
+                          where s.id = x and s.period_id = p_period and s.status <> 'holiday')
+    ) then
+      raise exception '時段不存在或是假日';
+    end if;
+    insert into public.leaves as l (period_id, slot_id, doctor_id, by_admin, note, created_by)
+    select p_period, x, p_doctor, true, v_note, public.my_doctor_id() from unnest(v_slots) as x
+    on conflict (doctor_id, slot_id) do update
+      set by_admin = true,
+          note = case when excluded.note <> '' then excluded.note else l.note end;
+  else
+    delete from public.leaves where period_id = p_period and doctor_id = p_doctor and slot_id = any(v_slots);
+  end if;
 
-  -- 預排請假排最前面且一定獲准；其餘依籤號，同號依種子
-  insert into public.results(period_id, slot_id, doctor_id, ticket_no, tie_break, rank, won, by_lottery, fixed)
-  select r.period_id, r.slot_id, r.doctor_id, r.ticket_no, r.tb, r.rnk,
-         r.fixed or r.rnk <= r.capacity,
-         -- 同號的一群人跨過上限線 → 這群人是靠抽籤決定
-         (not r.fixed and r.grp_size > 1 and r.grp_min <= r.capacity and r.grp_max > r.capacity),
-         r.fixed
-    from (
-      select q.*,
-             count(*) over (partition by q.slot_id, q.fixed, q.ticket_no) as grp_size,
-             min(q.rnk) over (partition by q.slot_id, q.fixed, q.ticket_no) as grp_min,
-             max(q.rnk) over (partition by q.slot_id, q.fixed, q.ticket_no) as grp_max
-        from (
-          select b.period_id, b.slot_id, b.doctor_id, b.ticket_no, b.fixed, s.capacity,
-                 md5(v_seed || ':' || b.slot_id::text || ':' || b.doctor_id::text) as tb,
-                 row_number() over (
-                   partition by b.slot_id
-                   order by b.fixed desc,
-                            b.ticket_no,
-                            md5(v_seed || ':' || b.slot_id::text || ':' || b.doctor_id::text),
-                            b.doctor_id
-                 )::int as rnk
-            from public.bids b
-            join public.slots s on s.id = b.slot_id
-           where b.period_id = p_period and (s.status = 'open' or (b.fixed and s.status <> 'holiday'))
-        ) q
-    ) r;
-
-  -- 種子另記在下方 DRAW 紀錄，這裡不重複記逐筆修改
-  perform set_config('app.in_draw', 'on', true);
-  perform set_config('app.skip_row_audit', 'on', true);
-  update public.periods
-     set draw_seed = v_seed, drawn_at = now(), drawn_by = public.my_doctor_id()
-   where id = p_period;
-  perform set_config('app.skip_row_audit', 'off', true);
-  perform set_config('app.in_draw', 'off', true);
-
-  select jsonb_build_object(
-           'seed', v_seed,
-           'bids', count(*),
-           'won', count(*) filter (where won),
-           'lost', count(*) filter (where not won),
-           'fixed', count(*) filter (where fixed),
-           'decided_by_lottery', count(*) filter (where by_lottery))
-    into v_summary
-    from public.results where period_id = p_period;
-
-  perform public.write_audit('DRAW', 'results', p_period::text, p_period, null, v_summary);
-  return v_summary;
+  perform public.write_audit('ADMIN_LEAVE', 'leaves', p_doctor::text, p_period, null,
+    jsonb_build_object('doctor', v_name, 'on', p_on, 'note', v_note, 'slots', public.slots_json(v_slots)));
 end $$;
 
 -- ── Row Level Security ───────────────────────────────────────────────────────
 alter table public.doctors   enable row level security;
 alter table public.periods   enable row level security;
 alter table public.slots     enable row level security;
-alter table public.bids      enable row level security;
-alter table public.results   enable row level security;
+alter table public.leaves    enable row level security;
 alter table public.audit_log enable row level security;
 alter table public.account_defaults enable row level security;   -- 沒有任何 policy → 網頁角色完全讀不到
 
@@ -773,17 +747,10 @@ create policy slots_select on public.slots for select to authenticated
     select 1 from public.periods p where p.id = period_id and p.status <> 'draft'));
 create policy slots_admin_update on public.slots for update to authenticated using (public.is_admin()) with check (public.is_admin());
 
--- 放籤：公開。啟用中的醫師可看到非草稿月份所有人的籤（含姓名與籤號），據以決定自己的籤序；
--- 管理員看全部。寫入一律透過 set_my_bids，只能改自己的
-create policy bids_select on public.bids for select to authenticated
-  using (public.is_admin() or (
-    public.my_doctor_id() is not null
-    and exists (select 1 from public.periods p where p.id = period_id and p.status <> 'draft')));
-
--- 結果：公布後大家都看得到；管理員隨時可看
-create policy results_select on public.results for select to authenticated
-  using (public.is_admin() or exists (
-    select 1 from public.periods p where p.id = period_id and p.status = 'published'));
+-- 請假（含備註）：直接讀表只有管理員和本人；別人的請假透過 period_leaves()（備註遮掉）
+-- 寫入一律透過 RPC
+create policy leaves_select on public.leaves for select to authenticated
+  using (public.is_admin() or doctor_id = public.my_doctor_id());
 
 -- 編輯紀錄：管理員看全部；醫師看自己做的
 create policy audit_select on public.audit_log for select to authenticated
@@ -791,25 +758,26 @@ create policy audit_select on public.audit_log for select to authenticated
 
 -- ── 權限 ─────────────────────────────────────────────────────────────────────
 -- 新版 Supabase 專案不會自動開放資料表給 authenticated，這裡明確授權（實際能看／能改哪幾筆由上面的 RLS 決定）
-revoke all on public.doctors, public.periods, public.slots, public.bids, public.results, public.audit_log, public.account_defaults from anon, authenticated;
+revoke all on public.doctors, public.periods, public.slots, public.leaves, public.audit_log, public.account_defaults from anon, authenticated;
 grant usage on schema public to authenticated;
-grant select on public.doctors, public.periods, public.slots, public.bids, public.results, public.audit_log to authenticated;
+grant select on public.doctors, public.periods, public.slots, public.leaves, public.audit_log to authenticated;
 grant update, delete on public.doctors, public.periods to authenticated;   -- 只有管理員（RLS）
 grant update on public.slots to authenticated;                             -- 只有管理員（RLS）
--- bids / results / audit_log / 新增醫師 / 建立月份 一律透過 RPC 函式寫入
+-- leaves / audit_log / 新增醫師 / 建立月份 一律透過 RPC 函式寫入
 
 -- 先全部收回（Supabase 預設會把 public schema 的函式開放給 anon / authenticated）
 revoke execute on all functions in schema public from public, anon, authenticated;
 
--- 登入的醫師可以呼叫的（各函式內部再檢查是不是管理員）
-grant execute on function public.my_doctor_id(), public.is_admin(), public.period_ticket_count(uuid),
+-- 登入的醫師可以呼叫的（各函式內部再檢查身分）
+grant execute on function public.my_doctor_id(), public.is_admin(),
   public.create_period(int, int, int), public.set_all_capacity(uuid, int),
-  public.set_my_bids(uuid, uuid[]), public.run_draw(uuid),
-  public.set_fixed_leaves(uuid, uuid, uuid[], boolean, text),
+  public.period_leaves(uuid), public.register_my_leaves(uuid, uuid[], text),
+  public.cancel_my_leaves(uuid, uuid[]), public.set_leave_note(uuid, uuid, text),
+  public.admin_set_leaves(uuid, uuid, uuid[], boolean, text),
   public.admin_add_doctor(text, text, text), public.admin_set_password(uuid, text), public.admin_restore_default(uuid),
   public.change_my_password(text, text)
   to authenticated;
--- 其餘（write_audit、_set_password、seed_doctor、renumber_bids…）只給內部或 SQL Editor 使用
+-- 其餘（write_audit、_set_password、seed_doctor、slots_json…）只給內部或 SQL Editor 使用
 
 -- =============================================================================
 -- 建立帳號：在 SQL Editor 執行（只有 SQL Editor 能呼叫 seed_admin / seed_doctor）

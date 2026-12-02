@@ -25,6 +25,8 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const settle = async () => { await sleep(150); await page.waitForFunction(() => !document.body.classList.contains('busy'), { timeout: 20000 }); await sleep(200); };
 const shot = (name) => page.screenshot({ path: fileURLToPath(new URL(name + '.png', SHOTS)), fullPage: true });
 const text = () => page.evaluate(() => document.body.innerText);
+// 畫面文字（去掉規則說明：說明裡本來就有「公假」等舉例）
+const dataText = () => page.evaluate(() => { const c = document.body.cloneNode(true); c.querySelectorAll('.rules').forEach(r => r.remove()); return c.innerText; });
 const lastToast = () => page.evaluate(() => [...document.querySelectorAll('.toast')].map(t => t.textContent).pop() || '');
 
 async function click(sel, txt, { exact = false } = {}) {
@@ -96,7 +98,7 @@ await logout();
 console.log('[管理員：醫師帳號]');
 await typeLogin('VGHUSER', 'vghuser');                 // 管理帳號，大寫也可以
 await page.waitForSelector('header.top', { timeout: 20000 }); await settle();
-ok((await text()).includes('管理員') && !(await text()).includes('我的放籤'), '管理帳號 vghuser 登入：有管理分頁、沒有「我的放籤」');
+ok((await text()).includes('管理員') && !(await text()).includes('我的請假'), '管理帳號 vghuser 登入：有管理分頁、沒有「我的請假」');
 await tab('醫師名單');
 await fill('input[placeholder=姓名]', '吳新');
 await fill('input[placeholder^=燈號]', '2001B');
@@ -140,54 +142,24 @@ ok(true, '李戊用預設密碼（麻專字號）登入 → 要先改密碼');
 await click('button', '登出');
 await page.waitForSelector('input.code-input', { timeout: 10000 });
 
-console.log('[管理員建立月份]');
+console.log('[管理員建立月份（草稿）]');
 await login('admin@test.org');
 ok((await text()).includes('管理員'), '管理員登入，看到管理分頁');
+ok(!(await text()).includes('抽籤'), '畫面上已沒有「抽籤」');
 await tab('月份設定');
 await page.evaluate(() => { const i = [...document.querySelectorAll('input[type=number]')]; i[i.length - 1].value = '1'; });
 await click('button', '建立', { exact: true });
-ok((await lastToast()).includes('已建立月份'), '建立月份：' + await lastToast());
+ok((await lastToast()).includes('已建立月份'), '建立月份（每時段上限 1）：' + await lastToast());
+ok(await page.evaluate(() => [...document.querySelectorAll('.st-btn')].map(b => b.textContent).join()) === '草稿,開放登記,已截止', '月份狀態只有 草稿 → 開放登記 → 已截止');
 await shot('02-admin-period');
 await tab('時段設定');
-const t0 = (await text()).match(/每人籤數：(\d+)/)?.[1];
-await click('button.mini', '設為假日');
-const t1 = (await text()).match(/每人籤數：(\d+)/)?.[1];
-ok(+t1 === +t0 - 2, `第一天設為假日，籤數 ${t0} → ${t1}`);
-// 第二天上午改成不開放
-await page.evaluate(() => { const s = document.querySelectorAll('.slot.admin.open select')[0]; s.value = 'closed'; s.dispatchEvent(new Event('change')); });
+await click('button.mini', '設為假日');                                     // 1/1（五）
+await page.evaluate(() => { const s = document.querySelectorAll('.slot.admin.open select')[0]; s.value = 'closed'; s.dispatchEvent(new Event('change')); });  // 1/4 上午不開放
 await settle();
 await shot('03-admin-slots');
-await tab('月份設定');
-await click('.st-btn', '開放放籤');
-ok(await page.evaluate(() => document.querySelector('.st-btn.active')?.textContent === '開放放籤'), '狀態改為開放放籤');
-await logout();
 
-console.log('[醫師放籤]');
-await login('a@test.org');
-await shot('04-doctor-empty');
-for (const i of [0, 1, 2]) await clickSlot(i);
-ok(await page.evaluate(() => document.querySelectorAll('.ticket-list li').length) === 3, '甲點了 3 個時段');
-ok((await text()).includes('尚未儲存'), '顯示尚未儲存');
-// 第 3 個移到最前
-await page.evaluate(() => document.querySelectorAll('.ticket-list li')[2].querySelector('button[title^=移到最前]').click()); await settle();
-const order = await page.evaluate(() => [...document.querySelectorAll('.ticket-list li .label')].map(x => x.textContent));
-await click('button.primary', '儲存籤序');
-ok((await lastToast()).includes('已儲存'), '甲儲存籤序：' + order.join(' / '));
-await shot('05-doctor-saved');
-await page.reload({ waitUntil: 'networkidle0' }); // 記憶體資料庫會重來，故只檢查重新整理前的狀態
-await page.waitForSelector('.auth-card', { timeout: 60000 });
-console.log('  （重新整理後資料庫重置，重新跑一次設定）');
-
-// 重新整理會清空記憶體資料庫 → 以下改為不重新整理、連續操作
-await login('admin@test.org');
-await tab('月份設定');
-await page.evaluate(() => { const i = [...document.querySelectorAll('input[type=number]')]; i[i.length - 1].value = '1'; });
-await click('button', '建立', { exact: true });
-await click('.st-btn', '開放放籤');
-
-console.log('[預排請假]');
-await tab('預排請假');
-// 表單：甲 1/6 上午 出國開會
+console.log('[管理員代為登記既有請假（草稿階段）]');
+await tab('代為登記');
 await page.evaluate(() => {
   const card = document.querySelector('main section.card');
   const [docSel, halfSel] = card.querySelectorAll('select');
@@ -196,112 +168,125 @@ await page.evaluate(() => {
   card.querySelector('input[type=date]').value = '2027-01-06';
   card.querySelector('input[placeholder^=備註]').value = '出國開會';
 });
-await click('button', '新增預排');
-ok((await lastToast()).includes('已預排 陳甲 1 個時段'), await lastToast());
-// 貼上多筆：丁 1/4 上午 公假
-await fill('textarea', '張丁, 1/4, 上午, 公假');
-await click('button', '全部新增');
-const fx = await text();
-ok(fx.includes('目前預排（2 位醫師、2 個時段）'), '預排清單：2 位醫師、2 個時段');
-ok(fx.includes('名額已被預排占滿') && fx.includes('1/4（一） 上午'), '提示 1/4 上午名額已被預排占滿');
-await shot('04b-admin-fixed');
+await click('button', '登記', { exact: true });
+ok((await lastToast()).includes('已幫 陳甲 登記 1 個時段'), await lastToast());
+await fill('textarea', '張丁, 1/5, 上午, 公假');
+await click('button', '全部登記');
+ok((await lastToast()).includes('已登記 1 個時段'), '貼上多筆：' + await lastToast());
+let t = await text();
+ok(t.includes('本月請假（2 位醫師、2 個時段）') && t.includes('出國開會') && t.includes('公假'), '代為登記清單：2 位醫師、2 個時段，管理員看得到備註');
+await shot('04-admin-keyin');
+await tab('月份設定');
+await click('.st-btn', '開放登記');
+ok(await page.evaluate(() => document.querySelector('.st-btn.active')?.textContent === '開放登記'), '狀態改為開放登記');
 await logout();
 
-async function bid(email, idxs) {
-  await login(email);
-  for (const i of idxs) await clickSlot(i);
-  await click('button.primary', '儲存籤序');
-  const t = await lastToast();
-  await logout();
-  return t;
-}
-const cellText = (i) => page.evaluate(i => document.querySelectorAll('button.slot.open')[i].innerText, i);
+const openCells = () => page.evaluate(() => [...document.querySelectorAll('button.slot.open')].map(b => ({ t: b.innerText, dis: b.disabled, cls: b.className })));
+const clickFree = (i) => page.evaluate(i => document.querySelectorAll('button.slot.open:not(:disabled)')[i].click(), i).then(settle);
 
-console.log('[醫師看到自己的預排]');
+console.log('[醫師登記請假]');
 await login('a@test.org');
-ok((await text()).includes('你有 1 個預排請假'), '甲看到「你有 1 個預排請假」');
-ok(await page.evaluate(() => document.querySelector('.ticket-list li.fixed')?.innerText.includes('#1')), '籤序第一列是鎖定的 #1 預排');
-for (const i of [0, 1, 2]) await clickSlot(i);
-ok(await page.evaluate(() => document.querySelector('.ticket-list .no-input').value) === '2', '甲自己點的第一個時段從 #2 開始');
-ok((await cellText(2)).includes('名額已被預排占滿') && (await cellText(2)).includes('目前候補'), '1/4 上午（丁預排）：甲顯示候補');
-ok(await page.evaluate(() => [...document.querySelectorAll('button.slot.open')].some(b => b.disabled && b.innerText.includes('預排請假'))), '甲的預排時段鎖定不能點');
-await shot('04c-doctor-fixed');
-await click('button.primary', '儲存籤序');
-ok((await lastToast()).includes('已儲存'), '甲：預排#1、時段0#2、時段1#3、時段2#4');
+t = await text();
+ok(t.includes('我的請假') && t.includes('先登記先得'), '陳甲看到「我的請假」與規則說明');
+let cells = await openCells();
+ok(cells.some(c => c.dis && c.cls.includes('admin-leave') && c.t.includes('已登記')), '管理員登記的 1/6 上午：🔒 已登記、不能點');
+ok(cells.some(c => c.dis && c.cls.includes('full') && c.t.includes('張丁')), '1/5 上午（張丁公假，上限 1）：額滿');
+ok(await page.evaluate(() => document.querySelector('.leave-list li.admin-leave')?.innerText.includes('出國開會')), '我的請假：看得到管理員幫我登記的備註「出國開會」');
+await clickFree(0); await clickFree(1);                     // 1/4 下午、1/5 下午
+ok((await text()).includes('登記請假（2 個時段）'), '選取 2 個時段');
+await page.evaluate(() => { const n = document.querySelector('textarea.note-box'); n.value = '家庭因素'; n.dispatchEvent(new Event('input')); });
+await shot('05-doctor-selected');
+await click('button.primary', '登記請假');
+ok((await lastToast()).includes('已登記 2 個時段'), '陳甲送出登記：' + await lastToast());
+ok(await page.evaluate(() => document.querySelectorAll('.leave-list li').length) === 3, '我的請假共 3 個時段（含管理員登記）');
+ok(await page.evaluate(() => [...document.querySelectorAll('.leave-list .note-input')].every(i => i.value === '家庭因素')), '自己登記的備註顯示在清單中');
+await fill('.leave-list .note-input', '家庭因素（小孩生病）', 0);
+ok((await lastToast()).includes('備註已儲存'), '修改備註');
+await page.evaluate(() => [...document.querySelectorAll('.leave-list li')][1].querySelector('button.danger').click()); await settle();
+ok((await lastToast()).includes('已取消登記') && await page.evaluate(() => document.querySelectorAll('.leave-list li').length) === 2, '取消 1/5 下午 → 剩 2 個時段');
+ok(!(await page.evaluate(() => [...document.querySelectorAll('.leave-list li.admin-leave button')].length)), '管理員登記的那筆沒有「取消」按鈕');
+await shot('06-doctor-registered');
 await logout();
-ok((await bid('b@test.org', [0, 2])).includes('已儲存'), '乙：時段0#1 時段2#2');
 
-console.log('[公開籤況]');
-await login('c@test.org');
-// 時段0 上限1：乙#1、甲#2 → 門檻 #1；時段1 上限1：甲#3 → 門檻 #3
-ok((await cellText(0)).includes('門檻 #1') && (await cellText(0)).includes('2 人'), '丙看得到時段0：2 人、門檻 #1');
-ok((await cellText(1)).includes('門檻 #3'), '時段1（上限1，甲#3）顯示門檻 #3');
-ok((await cellText(3)).includes('有空位'), '沒人放籤的時段顯示還有空位');
-await clickSlot(1); await clickSlot(0);                       // 丙：時段1#1、時段0#2
-ok((await cellText(1)).includes('目前排得進'), '丙 時段1 #1 → 目前排得進');
-ok((await cellText(0)).includes('目前候補'), '丙 時段0 #2 → 目前候補（甲乙都是 #1）');
-// 直接在籤序輸入號碼：把時段0 改成 1 號
-await page.evaluate(() => { const i = document.querySelectorAll('.ticket-list .no-input')[1]; i.value = '1'; i.dispatchEvent(new Event('change')); });
-await settle();
-ok((await cellText(0)).includes('同號要抽籤'), '把時段0 改成 #1 → 同號要抽籤');
-ok((await cellText(1)).includes('#2'), '時段1 自動變成 #2');
-await shot('05b-public-calendar');
+console.log('[其他醫師：看得到誰請假，看不到原因]');
+await login('b@test.org');
+t = await text();
+ok(t.includes('陳甲') && t.includes('張丁'), '林乙看得到陳甲、張丁請假');
+t = await dataText();
+ok(!['家庭因素', '小孩生病', '出國開會', '公假'].some(w => t.includes(w)), '林乙看不到任何人的備註（月曆）');
+cells = await openCells();
+ok(cells.some(c => c.dis && c.cls.includes('full') && c.t.includes('陳甲')), '1/4 下午被陳甲登記走 → 林乙看到額滿');
 await click('.seg button', '列表');
-const listText = await text();
-ok(['陳甲', '林乙', '門檻 #1'].every(w => listText.includes(w)), '列表模式看得到所有人的姓名與籤號');
-await shot('05c-public-list');
-await click('button.primary', '儲存籤序');
-ok((await lastToast()).includes('已儲存'), '丙儲存：時段0#1 時段1#2');
+t = await dataText();
+ok(t.includes('陳甲') && !['家庭因素', '出國開會', '公假'].some(w => t.includes(w)), '列表模式也看不到備註');
+await shot('07-other-doctor-list');
 await click('.seg button', '月曆');
+// 用「選一段期間」：1/7～1/8 全天 → 4 個時段
+await page.evaluate(() => {
+  const [a, b] = document.querySelectorAll('.reg-box input[type=date]');
+  a.value = '2027-01-07'; b.value = '2027-01-08';
+});
+await click('.reg-box button', '加入選取');
+ok((await lastToast()).includes('加入選取 4 個時段'), await lastToast());
+await page.evaluate(() => {
+  const [a, b] = document.querySelectorAll('.reg-box input[type=date]');
+  a.value = '2027-01-04'; b.value = '';
+});
+await click('.reg-box button', '加入選取');
+ok((await lastToast()).includes('略過'), '額滿／不開放的時段自動略過：' + await lastToast());
+await click('button.primary', '登記請假');
+ok((await lastToast()).includes('已登記 4 個時段'), '林乙不填備註登記 4 個時段');
 await logout();
 
-console.log('[管理員抽籤]');
+console.log('[管理員：總覽、超過上限、改備註、截止]');
 await login('admin@test.org');
-await tab('放籤總覽');
-ok((await text()).includes('3 / 5 人已自己放籤'), '放籤總覽：3 / 5 人已自己放籤（丁只有預排；管理帳號不算）');
-ok((await text()).includes('尚未放籤：') && (await text()).includes('張丁'), '丁列在尚未放籤');
-await shot('06-admin-bids');
-await tab('抽籤');
-ok(await page.evaluate(() => [...document.querySelectorAll('button')].find(b => b.textContent === '執行抽籤').disabled), '開放中「執行抽籤」不能按');
+await tab('請假總覽');
+t = await text();
+ok(['家庭因素（小孩生病）', '出國開會', '公假'].every(w => t.includes(w)), '請假總覽：管理員看得到所有備註');
+ok(t.includes('共 7 人次：本人登記 5、管理員登記 2'), '總覽統計：7 人次（本人 5、管理員 2）');
+ok(t.includes('本月沒有請假的醫師') && t.includes('黃丙'), '列出沒有請假的醫師');
+await shot('08-admin-overview');
+await tab('代為登記');
+await page.evaluate(() => {
+  const card = document.querySelector('main section.card');
+  const [docSel, halfSel] = card.querySelectorAll('select');
+  docSel.value = [...docSel.options].find(o => o.textContent === '黃丙').value;
+  halfSel.value = 'PM';
+  card.querySelector('input[type=date]').value = '2027-01-04';
+  card.querySelector('input[placeholder^=備註]').value = '預排休假';
+});
+await click('button', '登記', { exact: true });
+ok((await lastToast()).includes('超過上限'), '代為登記到已額滿的時段：' + await lastToast());
+ok((await text()).includes('人數超過上限的時段'), '顯示超過上限的時段清單');
+await page.evaluate(() => { window.prompt = () => '預排休假（已核准）'; });
+await page.evaluate(() => [...document.querySelectorAll('.name-tag')].find(x => x.innerText.includes('預排休假')).querySelector('button[title=修改備註]').click()); await settle();
+ok((await lastToast()).includes('備註已儲存') && (await text()).includes('預排休假（已核准）'), '管理員修改備註');
+await page.evaluate(() => { window.prompt = () => null; });
+await shot('09-admin-keyin-over');
 await tab('月份設定');
 await click('.st-btn', '已截止');
-await tab('抽籤');
-await click('button', '執行抽籤');
-ok((await lastToast()).includes('抽籤完成'), await lastToast());
-await shot('07-admin-draw');
-await tab('抽籤結果');
-await shot('08-admin-results');
-const resText = await text();
-ok(resText.includes('結果尚未公布'), '未公布時管理員看到提醒');
-await tab('抽籤');
-await click('button', '公布結果');
-ok((await text()).includes('已公布結果'), '已公布');
 await tab('編輯紀錄');
 await sleep(500); await settle();
-await shot('09-admin-audit');
 const audit = await text();
-ok(['建立月份', '放籤', '抽籤', '修改'].every(w => audit.includes(w)), '編輯紀錄有建立月份／放籤／抽籤／修改');
-await tab('醫師名單');
-await shot('10-admin-doctors');
+ok(['建立月份', '代為登記', '登記請假', '取消請假', '修改備註'].every(w => audit.includes(w)), '編輯紀錄有建立月份／代為登記／登記請假／取消請假／修改備註');
+await shot('10-admin-audit');
 await logout();
 
-console.log('[醫師看結果]');
-await login('c@test.org');
-await shot('11-doctor-published-mine');
-await tab('抽籤結果');
-await shot('12-doctor-results');
-const cText = await text();
-ok(cText.includes('我的結果') && /獲准/.test(cText), '丙看得到自己的結果');
-ok(!(await page.evaluate(() => document.querySelector('button.slot.open:not(:disabled)'))), '公布後不能再點時段');
+console.log('[截止後醫師只能看]');
+await login('a@test.org');
+ok(!(await page.evaluate(() => document.querySelector('button.slot:not(:disabled)'))), '截止後月曆不能點');
+ok(!(await page.evaluate(() => document.querySelector('.reg-box, .leave-list button, .note-input'))), '截止後沒有登記表單、取消按鈕、備註輸入框');
+ok((await text()).includes('家庭因素（小孩生病）'), '截止後仍看得到自己的備註');
+await shot('11-doctor-closed');
 await logout();
 
 console.log('[手機版面]');
 await page.setViewport({ width: 390, height: 844, isMobile: true });
 await page.goto(BASE, { waitUntil: 'networkidle0' }); await page.waitForSelector('.auth-card', { timeout: 60000 });
-await login('admin@test.org'); await tab('月份設定'); await click('button', '建立', { exact: true }); await click('.st-btn', '開放放籤'); await logout();
+await login('admin@test.org'); await tab('月份設定'); await click('button', '建立', { exact: true }); await click('.st-btn', '開放登記'); await logout();
 await login('a@test.org');
-for (const i of [3, 0, 5]) await clickSlot(i);
-await shot('13-mobile');
+for (const i of [3, 0, 5]) await clickFree(i);
+await shot('12-mobile');
 
 // 預期內：測試頁沒有 favicon；故意打錯密碼、兩次新密碼不同（app 會 console.error 原始錯誤）
 const unexpected = errors.filter(e => !/favicon\.ico|Invalid login credentials|新密碼不一致/.test(e));
